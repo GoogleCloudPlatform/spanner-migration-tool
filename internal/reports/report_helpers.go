@@ -406,7 +406,7 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 				issue := internal.DisabledObjectSkipped
 				toAppend := Issue{
 					Category:    IssueDB[issue].Category,
-					Description: fmt.Sprintf("Table '%s': Foreign Key '%s' is disabled in the source database and has been skipped", conv.SpSchema[tableId].Name, fkName),
+					Description: fmt.Sprintf("Table '%s': Foreign Key '%s' %s", conv.SpSchema[tableId].Name, fkName, IssueDB[issue].Brief),
 				}
 				l = append(l, toAppend)
 			}
@@ -414,7 +414,7 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 				issue := internal.DisabledObjectSkipped
 				toAppend := Issue{
 					Category:    IssueDB[issue].Category,
-					Description: fmt.Sprintf("Table '%s': Check constraint '%s' is disabled in the source database and has been skipped", conv.SpSchema[tableId].Name, ckName),
+					Description: fmt.Sprintf("Table '%s': Check constraint '%s' %s", conv.SpSchema[tableId].Name, ckName, IssueDB[issue].Brief),
 				}
 				l = append(l, toAppend)
 			}
@@ -945,7 +945,7 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.SequenceCreated:              {Brief: "Spanner sequences are bit-reversed, so the source sequence's start value and increment are not kept. Set Skipped Range or Start with Counter to avoid duplicate value errors", Severity: warning, Category: "SEQUENCE_CREATED"},
 	internal.ForeignKeyOnDelete:           {Brief: "Spanner supports only ON DELETE CASCADE/NO ACTION", Severity: warning, Category: "FOREIGN_KEY_ACTIONS"},
 	internal.ForeignKeyOnUpdate:           {Brief: "Spanner supports only ON UPDATE NO ACTION", Severity: warning, Category: "FOREIGN_KEY_ACTIONS"},
-	internal.ForeignKeyActionNotSupported: {Brief: "Spanner Migration Tool supports foreign key action migration only for MySQL, PostgreSQL, and Oracle sources", Severity: warning, Category: "FOREIGN_KEY_ACTIONS"},
+	internal.ForeignKeyActionNotSupported: {Brief: "Spanner Migration Tool supports foreign key action migration only for MySQL, PostgreSQL, Oracle, and SQL Server sources", Severity: warning, Category: "FOREIGN_KEY_ACTIONS"},
 	internal.NumericPKNotSupported:        {Brief: "Spanner PostgreSQL does not support numeric primary keys / unique indices", Severity: warning, Category: "NUMERIC_PK_NOT_SUPPORTED"},
 	internal.DefaultValueError:            {Brief: "Some columns have default value expressions not supported by Spanner. Please fix them to continue migration.", Severity: Errors, batch: true, Category: "INCOMPATIBLE_DEFAULT_VALUE_CONSTRAINTS"},
 	internal.PrecisionLoss:                {Brief: "Numeric only supports (38,9) precision. Be aware of potential precision loss due to type mapping.", Severity: warning, Category: "PRECISION_LOSS"},
@@ -961,8 +961,8 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.IdentityPrimaryKeyAdded: {Brief: "column was added as the INT64 identity primary key because the source identity primary key column is not INT64. The source primary key columns are kept, with a unique index", Severity: warning, Category: "IDENTITY_PRIMARY_KEY_ADDED",
 		CategoryDescription: "Identity primary key column type is not INT64, INT64 identity column added as primary key"},
 	internal.ForeignKeyDeferrableNotSupported: {Brief: "Spanner does not support deferrable foreign keys, so it will be enforced immediately", Severity: warning, Category: "FOREIGN_KEY_DEFERRABLE_NOT_SUPPORTED"},
-	internal.DisabledObjectSkipped: {Brief: "is disabled or unusable in the source database and has been skipped", Severity: warning, Category: "DISABLED_OBJECT_SKIPPED",
-		CategoryDescription: "Disabled or unusable source database objects were skipped"},
+	internal.DisabledObjectSkipped: {Brief: "is disabled, not validated or unusable in the source database and has been skipped", Severity: warning, Category: "DISABLED_OBJECT_SKIPPED",
+		CategoryDescription: "Disabled, not validated or unusable source database objects were skipped"},
 	internal.PGBytesLengthNotSupported: {Brief: "Spanner PostgreSQL bytea has no length, so the source length limit is not enforced", Severity: warning, Category: "PG_BYTES_LENGTH_NOT_SUPPORTED"},
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",

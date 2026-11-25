@@ -793,7 +793,7 @@ func (isi InfoSchemaImpl) getCheckConstraints(conv *internal.Conv, table common.
 			cc.definition 
 		FROM sys.check_constraints cc 
 		WHERE cc.parent_object_id = OBJECT_ID(QUOTENAME(@p1) + '.' + QUOTENAME(@p2))
-			AND cc.is_disabled = 0
+			AND cc.is_disabled = 0 AND (cc.is_not_trusted = 0 OR cc.is_not_for_replication = 1) -- the others are reported by GetDisabledObjects
 		ORDER BY cc.name;
 	`
 	rows, err := isi.Db.Query(q, table.Schema, table.Name)
@@ -811,10 +811,11 @@ func (isi InfoSchemaImpl) getCheckConstraints(conv *internal.Conv, table common.
 		if name == "" || definition == "" {
 			continue
 		}
-		fixedName, _ := internal.FixName(name)
+		// The source name is kept as is: the Spanner name is fixed when the
+		// constraint is converted, so the report can list the rename.
 		checkConstraints = append(checkConstraints, schema.CheckConstraint{
 			Id:     internal.GenerateCheckConstrainstId(),
-			Name:   fixedName,
+			Name:   name,
 			Expr:   sanitizeSQLServerExpression(definition, true),
 			ExprId: internal.GenerateExpressionId(),
 		})
@@ -830,11 +831,14 @@ func (isi InfoSchemaImpl) GetForeignKeys(conv *internal.Conv, table common.Schem
 		OBJECT_NAME (FK.referenced_object_id) AS [referenced_table],
 		COL_NAME(FKC.parent_object_id, FKC.parent_column_id) AS [column],  
 		COL_NAME(FKC.referenced_object_id, FKC.referenced_column_id) AS [referenced_column],  
-		FK.name AS [foreign_key_name]
+		FK.name AS [foreign_key_name],
+		FK.delete_referential_action_desc,
+		FK.update_referential_action_desc
 	FROM sys.foreign_keys AS FK  
 	INNER JOIN sys.foreign_key_columns AS FKC   
     ON FK.object_id = FKC.constraint_object_id  
 	WHERE FK.parent_object_id = OBJECT_ID(QUOTENAME(@p1) + '.' + QUOTENAME(@p2))
+		AND FK.is_disabled = 0 AND (FK.is_not_trusted = 0 OR FK.is_not_for_replication = 1) -- the others are reported by GetDisabledObjects
 	ORDER BY FK.name, FKC.constraint_column_id;
 	`
 
@@ -844,11 +848,11 @@ func (isi InfoSchemaImpl) GetForeignKeys(conv *internal.Conv, table common.Schem
 	}
 	defer rows.Close()
 	var refTable common.SchemaAndName
-	var col, refCol, fKeyName string
+	var col, refCol, fKeyName, onDelete, onUpdate string
 	fKeys := make(map[string]common.FkConstraint)
 	var keyNames []string
 	for rows.Next() {
-		err := rows.Scan(&refTable.Schema, &refTable.Name, &col, &refCol, &fKeyName)
+		err := rows.Scan(&refTable.Schema, &refTable.Name, &col, &refCol, &fKeyName, &onDelete, &onUpdate)
 		if err != nil {
 			conv.Unexpected(fmt.Sprintf("Can't scan: %v", err))
 			continue
@@ -861,7 +865,7 @@ func (isi InfoSchemaImpl) GetForeignKeys(conv *internal.Conv, table common.Schem
 			fKeys[fKeyName] = fk
 			continue
 		}
-		fKeys[fKeyName] = common.FkConstraint{Name: fKeyName, Table: tableName, Refcols: []string{refCol}, Cols: []string{col}}
+		fKeys[fKeyName] = common.FkConstraint{Name: fKeyName, Table: tableName, Refcols: []string{refCol}, Cols: []string{col}, OnDelete: toFkAction(onDelete), OnUpdate: toFkAction(onUpdate)}
 		keyNames = append(keyNames, fKeyName)
 	}
 
@@ -873,9 +877,85 @@ func (isi InfoSchemaImpl) GetForeignKeys(conv *internal.Conv, table common.Schem
 				Name:             fKeys[k].Name,
 				ColumnNames:      fKeys[k].Cols,
 				ReferTableName:   fKeys[k].Table,
-				ReferColumnNames: fKeys[k].Refcols})
+				ReferColumnNames: fKeys[k].Refcols,
+				OnDelete:         fKeys[k].OnDelete,
+				OnUpdate:         fKeys[k].OnUpdate})
 	}
 	return foreignKeys, nil
+}
+
+// toFkAction converts a referential action as reported by
+// sys.foreign_keys.*_referential_action_desc (NO_ACTION, CASCADE, SET_NULL,
+// SET_DEFAULT) to the form used by the other sources (constants.FK_*).
+func toFkAction(desc string) string {
+	switch strings.ToUpper(strings.TrimSpace(desc)) {
+	case "NO_ACTION":
+		return constants.FK_NO_ACTION
+	case "CASCADE":
+		return constants.FK_CASCADE
+	case "SET_NULL":
+		return constants.FK_SET_NULL
+	case "SET_DEFAULT":
+		return constants.FK_SET_DEFAULT
+	}
+	return strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(desc)), "_", " ")
+}
+
+// GetDisabledObjects returns the names of the table's foreign keys and CHECK
+// constraints that are disabled or not trusted, and of its disabled indexes.
+// They are not migrated (GetForeignKeys, GetConstraints and GetIndexes skip
+// them) and are reported instead.
+//
+// A constraint is not trusted when its existing rows were not checked (it was
+// added WITH NOCHECK, or enabled again without WITH CHECK), so the data may
+// violate it. A NOT FOR REPLICATION constraint is also marked as not trusted,
+// but it is enforced for normal writes, so it is migrated.
+//
+// Only the indexes that GetIndexes would otherwise convert (row-store
+// clustered or nonclustered, not the primary key, not hypothetical) are
+// returned: GetIndexes reports the other index types as Unexpected.
+func (isi InfoSchemaImpl) GetDisabledObjects(conv *internal.Conv, table common.SchemaAndName) (foreignKeys, checkConstraints, indexes []string, err error) {
+	q := `
+		SELECT 'FK' AS kind, fk.name FROM sys.foreign_keys fk
+		WHERE fk.parent_object_id = OBJECT_ID(QUOTENAME(@p1) + '.' + QUOTENAME(@p2))
+			AND (fk.is_disabled = 1 OR (fk.is_not_trusted = 1 AND fk.is_not_for_replication = 0))
+		UNION ALL
+		SELECT 'CHECK' AS kind, cc.name FROM sys.check_constraints cc
+		WHERE cc.parent_object_id = OBJECT_ID(QUOTENAME(@p1) + '.' + QUOTENAME(@p2))
+			AND (cc.is_disabled = 1 OR (cc.is_not_trusted = 1 AND cc.is_not_for_replication = 0))
+		UNION ALL
+		SELECT 'INDEX' AS kind, IX.name FROM sys.indexes IX
+		INNER JOIN sys.tables TAB ON IX.object_id = TAB.object_id
+		WHERE IX.is_primary_key = 0
+			AND TAB.is_ms_shipped = 0
+			AND TAB.name = @p2
+			AND TAB.schema_id = SCHEMA_ID(@p1)
+			AND IX.type IN (1, 2) -- 1: clustered, 2: nonclustered (row-store)
+			AND IX.is_hypothetical = 0
+			AND IX.is_disabled = 1
+		ORDER BY kind, name;
+	`
+	rows, err := isi.Db.Query(q, table.Schema, table.Name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer rows.Close()
+	var kind, name string
+	for rows.Next() {
+		if err := rows.Scan(&kind, &name); err != nil {
+			conv.Unexpected(fmt.Sprintf("Can't scan disabled object: %v", err))
+			continue
+		}
+		switch kind {
+		case "FK":
+			foreignKeys = append(foreignKeys, name)
+		case "CHECK":
+			checkConstraints = append(checkConstraints, name)
+		case "INDEX":
+			indexes = append(indexes, name)
+		}
+	}
+	return foreignKeys, checkConstraints, indexes, rows.Err()
 }
 
 // GetIndexes return a list of all indexes for the specified table.
@@ -918,7 +998,8 @@ func (isi InfoSchemaImpl) GetIndexes(conv *internal.Conv, table common.SchemaAnd
 	//   - an index of a type other than a row-store B-tree (XML, spatial,
 	//     columnstore, hash; full-text indexes are reported separately by
 	//     reportFullTextIndex),
-	//   - an index that is disabled in the source,
+	//   - an index that is disabled in the source (GetDisabledObjects
+	//     reports it),
 	//   - an index that references a column not present in colNameIdMap (e.g. a
 	//     HIDDEN temporal period column filtered out by GetColumns).
 	skipped := make(map[string]bool)
@@ -944,7 +1025,6 @@ func (isi InfoSchemaImpl) GetIndexes(conv *internal.Conv, table common.SchemaAnd
 				conv.Unexpected(fmt.Sprintf("Skipping index %s on table %s.%s: index type %s has no Spanner equivalent", name, table.Schema, table.Name, strings.ToUpper(strings.TrimSpace(typeDesc))))
 			case isDisabled == "true" || isDisabled == "1":
 				skipped[name] = true
-				conv.Unexpected(fmt.Sprintf("Skipping index %s on table %s.%s: it is disabled in the source database", name, table.Schema, table.Name))
 			case filterDefinition.Valid && filter != "":
 				msg := fmt.Sprintf("Index %s on table %s.%s has the filter %s, which is not migrated: the Spanner index covers all rows", name, table.Schema, table.Name, filter)
 				if indexMap[name].Unique {
