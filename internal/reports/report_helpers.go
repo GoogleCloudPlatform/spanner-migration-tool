@@ -293,6 +293,10 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 			}
 		}
 
+		if p.severity == warning {
+			l = append(l, buildDroppedDependentIssues(conv, tableId)...)
+		}
+
 		// added if condition to add table level Errors
 		if p.severity == Errors && len(conv.InvalidCheckExp[tableId]) != 0 {
 
@@ -961,6 +965,8 @@ var IssueDB = map[internal.SchemaIssue]struct {
 		CategoryDescription: "Disabled or unusable source database objects were skipped"},
 	internal.PGBytesLengthNotSupported: {Brief: "Spanner PostgreSQL bytea has no length, so the source length limit is not enforced", Severity: warning, Category: "PG_BYTES_LENGTH_NOT_SUPPORTED"},
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
+	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",
+		CategoryDescription: "Indexes or foreign keys were dropped because a column they used was deleted"},
 }
 
 type Severity int
@@ -996,6 +1002,23 @@ type tableIssueDescriber func(conv *internal.Conv, tableId string) (string, bool
 var tableIssueDescribers = map[internal.SchemaIssue]tableIssueDescriber{
 	internal.InheritedTable:     describeInheritedTable,
 	internal.NonPublicSchemaRef: describeNonPublicSchemaRef,
+}
+
+// buildDroppedDependentIssues renders one warning per index or foreign key of
+// the table that was dropped because a column it used was deleted.
+func buildDroppedDependentIssues(conv *internal.Conv, tableId string) []Issue {
+	var l []Issue
+	for _, d := range conv.DroppedDependents[tableId] {
+		column := fmt.Sprintf("its column '%s'", d.ColumnName)
+		if d.ReferTableName != "" {
+			column = fmt.Sprintf("its referenced column '%s' of table '%s'", d.ColumnName, d.ReferTableName)
+		}
+		l = append(l, Issue{
+			Category:    IssueDB[internal.DependentObjectDropped].Category,
+			Description: fmt.Sprintf("Table '%s': %s '%s' was dropped because %s was deleted", conv.SpSchema[tableId].Name, d.Kind, d.Name, column),
+		})
+	}
+	return l
 }
 
 // buildTableLevelIssues renders the table level issues matching severity.
