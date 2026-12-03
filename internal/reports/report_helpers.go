@@ -762,6 +762,20 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 					}
 					l = append(l, toAppend)
 
+				case internal.NumericIndexNotSupported:
+					description := fmt.Sprintf("Table '%s': Column '%s', type %s is mapped to %s. %s", conv.SpSchema[tableId].Name, spColName, srcColType, spColType, IssueDB[i].Brief)
+					if indexes := skippedIndexesWithKey(conv, tableId, colId); len(indexes) > 0 {
+						verb := "was"
+						if len(indexes) > 1 {
+							verb = "were"
+						}
+						description = fmt.Sprintf("Table '%s': Column '%s', type %s is mapped to %s, so %s with this column as a key %s not migrated. %s", conv.SpSchema[tableId].Name, spColName, srcColType, spColType, joinWithAnd(indexes), verb, IssueDB[i].Brief)
+					}
+					toAppend := Issue{
+						Category:    IssueDB[i].Category,
+						Description: description,
+					}
+					l = append(l, toAppend)
 				case internal.DefaultValueError:
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
@@ -793,6 +807,42 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 		body = append(body, tableReportBody{Heading: heading, IssueBody: l})
 	}
 	return body
+}
+
+// skippedIndexesWithKey describes the source indexes of table tableId that
+// have column colId as a key column and are not in the Spanner schema, e.g.
+// "index 'a'" or "unique index 'b'".
+func skippedIndexesWithKey(conv *internal.Conv, tableId, colId string) []string {
+	migrated := make(map[string]bool)
+	for _, spIdx := range conv.SpSchema[tableId].Indexes {
+		migrated[spIdx.Id] = true
+	}
+	var indexes []string
+	for _, srcIdx := range conv.SrcSchema[tableId].Indexes {
+		if migrated[srcIdx.Id] {
+			continue
+		}
+		for _, k := range srcIdx.Keys {
+			if k.ColId != colId {
+				continue
+			}
+			kind := "index"
+			if srcIdx.Unique {
+				kind = "unique index"
+			}
+			indexes = append(indexes, fmt.Sprintf("%s '%s'", kind, srcIdx.Name))
+			break
+		}
+	}
+	return indexes
+}
+
+// joinWithAnd joins items as "a", "a and b" or "a, b and c".
+func joinWithAnd(items []string) string {
+	if len(items) <= 1 {
+		return strings.Join(items, "")
+	}
+	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
 }
 
 // Contains check string present in list.
@@ -967,6 +1017,7 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",
 		CategoryDescription: "Indexes or foreign keys were dropped because a column they used was deleted"},
+	internal.NumericIndexNotSupported: {Brief: "Spanner PostgreSQL does not support indexes on numeric columns", Severity: warning, Category: "NUMERIC_INDEX_NOT_SUPPORTED"},
 }
 
 type Severity int

@@ -281,7 +281,7 @@ func Test_cvtIndexes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := cvtIndexes(tt.args.conv, tt.args.tableId, tt.args.srcIndexes, tt.args.spColIds, tt.args.conv.SpSchema[tt.args.tableId].ColDefs)
+			got := cvtIndexes(tt.args.conv, tt.args.tableId, tt.args.srcIndexes, tt.args.spColIds, tt.args.conv.SpSchema[tt.args.tableId].ColDefs, map[string][]internal.SchemaIssue{})
 			if !reflect.DeepEqual(got, tt.ExpectedSpIndexes) {
 				t.Errorf("cvtIndexes() = %v and wants %v", got, tt.ExpectedSpIndexes)
 			}
@@ -1900,4 +1900,78 @@ func TestSchemaToSpannerDDLHelper_ForeignKeyAndCheckConstraintStates(t *testing.
 		internal.ForeignKeyOnDelete,
 		internal.ForeignKeyDeferrableNotSupported,
 	}, conv.SchemaIssues["t2"].TableLevelIssues)
+}
+
+// On a PostgreSQL-dialect database Spanner does not support indexes on
+// NUMERIC columns, so such indexes are skipped. The report names each skipped
+// index and its NUMERIC key column (#1446, #1486).
+func TestSchemaToSpannerDDLHelper_PGNumericIndexReported(t *testing.T) {
+	srcTable := schema.Table{
+		Name:        "items",
+		Id:          "t1",
+		ColIds:      []string{"c1", "c2", "c3"},
+		PrimaryKeys: []schema.Key{{ColId: "c1", Order: 1}},
+		ColDefs: map[string]schema.Column{
+			"c1": {Name: "id", Id: "c1", NotNull: true, Type: schema.Type{Name: "int"}},
+			"c2": {Name: "name", Id: "c2", Type: schema.Type{Name: "nvarchar", Mods: []int64{30}}},
+			"c3": {Name: "amount", Id: "c3", Type: schema.Type{Name: "decimal", Mods: []int64{10, 2}}},
+		},
+		Indexes: []schema.Index{
+			{Id: "i1", Name: "items_amount_ix", Keys: []schema.Key{{ColId: "c3", Order: 1}}},
+			{Id: "i2", Name: "items_name_amount_ix", Keys: []schema.Key{{ColId: "c2", Order: 1}, {ColId: "c3", Order: 2}}},
+			{Id: "i3", Name: "items_amount_uk", Unique: true, Keys: []schema.Key{{ColId: "c3", Order: 1}}},
+			{Id: "i4", Name: "items_name_ix", Keys: []schema.Key{{ColId: "c2", Order: 1}}},
+		},
+	}
+	mockToddl := new(MockToDdl)
+	mockToddl.On("ToSpannerType", mock.Anything, "", schema.Type{Name: "int"}, true).Return(ddl.Type{Name: ddl.Int64}, []internal.SchemaIssue(nil))
+	mockToddl.On("ToSpannerType", mock.Anything, "", schema.Type{Name: "nvarchar", Mods: []int64{30}}, false).Return(ddl.Type{Name: ddl.String, Len: 30}, []internal.SchemaIssue(nil))
+	mockToddl.On("ToSpannerType", mock.Anything, "", schema.Type{Name: "decimal", Mods: []int64{10, 2}}, false).Return(ddl.Type{Name: ddl.Numeric}, []internal.SchemaIssue(nil))
+
+	indexNames := func(conv *internal.Conv) []string {
+		var names []string
+		for _, idx := range conv.SpSchema["t1"].Indexes {
+			names = append(names, idx.Name)
+		}
+		return names
+	}
+
+	t.Run("PostgreSQL dialect", func(t *testing.T) {
+		conv := internal.MakeConv()
+		conv.SetSchemaMode()
+		conv.SpDialect = constants.DIALECT_POSTGRESQL
+		conv.SrcSchema["t1"] = srcTable
+
+		ss := SchemaToSpannerImpl{}
+		assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, srcTable, false))
+		// The indexes with a NUMERIC key are still skipped.
+		assert.Equal(t, []string{"items_name_ix"}, indexNames(conv))
+
+		rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.SQLSERVER, "testdb", conv, nil, true, true)
+		if assert.Equal(t, 1, len(rep.TableReports)) && assert.Equal(t, 1, len(rep.TableReports[0].Issues)) {
+			assert.Equal(t, "Warning", rep.TableReports[0].Issues[0].IssueType)
+			assert.Equal(t, []reports.Issue{
+				{
+					Category:    "NUMERIC_INDEX_NOT_SUPPORTED",
+					Description: "Table 'items': Column 'amount', type decimal(10,2) is mapped to numeric, so index 'items_amount_ix', index 'items_name_amount_ix' and unique index 'items_amount_uk' with this column as a key were not migrated. Spanner PostgreSQL does not support indexes on numeric columns",
+				},
+			}, rep.TableReports[0].Issues[0].IssueList)
+		}
+		assert.NotEqual(t, "EXCELLENT", rep.TableReports[0].SchemaReport.Rating)
+	})
+
+	t.Run("GoogleSQL dialect", func(t *testing.T) {
+		conv := internal.MakeConv()
+		conv.SetSchemaMode()
+		conv.SrcSchema["t1"] = srcTable
+
+		ss := SchemaToSpannerImpl{}
+		assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, srcTable, false))
+		assert.Equal(t, []string{"items_amount_ix", "items_name_amount_ix", "items_amount_uk", "items_name_ix"}, indexNames(conv))
+
+		rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.SQLSERVER, "testdb", conv, nil, true, true)
+		if assert.Equal(t, 1, len(rep.TableReports)) {
+			assert.Empty(t, rep.TableReports[0].Issues)
+		}
+	})
 }
