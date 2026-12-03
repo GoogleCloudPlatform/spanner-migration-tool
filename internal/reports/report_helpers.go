@@ -134,6 +134,9 @@ func buildTableReport(conv *internal.Conv, tableId string, badWrites map[string]
 		tr.Warnings = warnings
 		schemaIssues := conv.SchemaIssues[tableId].TableLevelIssues
 		tr.Errors = countActionableIssues(schemaIssues)
+		if len(spSchema.PrimaryKeys) > ddl.MaxKeyColumns {
+			tr.Errors++
+		}
 		if pk, ok := conv.SyntheticPKeys[tableId]; ok {
 			tr.SyntheticPKey = pk.ColId
 			synthColName := conv.SpSchema[tableId].ColDefs[pk.ColId].Name
@@ -242,6 +245,16 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 				}
 			}
 
+		}
+
+		// Checked against the current primary key rather than recorded during
+		// conversion, so that the report stays right when the key is edited.
+		if p.severity == Errors && len(spSchema.PrimaryKeys) > ddl.MaxKeyColumns {
+			issue := internal.PrimaryKeyLimitExceeded
+			l = append(l, Issue{
+				Category:    IssueDB[issue].Category,
+				Description: fmt.Sprintf("Table '%s': the primary key has %d columns, but Spanner allows at most %d, so Spanner will reject this table. Please remove columns from the primary key", spSchema.Name, len(spSchema.PrimaryKeys), ddl.MaxKeyColumns),
+			})
 		}
 
 		if p.severity == note {
@@ -967,6 +980,8 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",
 		CategoryDescription: "Indexes or foreign keys were dropped because a column they used was deleted"},
+	internal.PrimaryKeyLimitExceeded: {Brief: fmt.Sprintf("Spanner allows at most %d columns in a primary key", ddl.MaxKeyColumns), Severity: Errors, Category: "PRIMARY_KEY_LIMIT_EXCEEDED",
+		CategoryDescription: "Primary key has more columns than Spanner allows"},
 }
 
 type Severity int
