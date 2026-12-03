@@ -673,14 +673,14 @@ func TestToSpannerDDL_SequenceNames(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.dialect, func(t *testing.T) {
-			intCol := []driver.Value{"id", "int", "NO", "(NEXT VALUE FOR order_seq)", nil, 10, 0, 0}
-			ms := columnMocks("dbo", "orders", [][]driver.Value{intCol, {"v", "int", "YES", nil, nil, 10, 0, 0}})
+			intCol := []driver.Value{"id", "int", "NO", "(NEXT VALUE FOR order_seq)", nil, 10, 0, 0, nil}
+			ms := columnMocks("dbo", "orders", [][]driver.Value{intCol, {"v", "int", "YES", nil, nil, 10, 0, 0, nil}})
 			ms = append(ms, sequenceMocks(
 				[][]driver.Value{{"sales", "order_seq"}, {"dbo", "order_seq"}, {"dbo", "items"}},
 				[][]driver.Value{{"orders"}, {"invoices"}, {"items"}, {"amounts"}})...)
-			ms = append(ms, columnMocks("sales", "invoices", [][]driver.Value{intCol, {"v", "int", "YES", nil, nil, 10, 0, 0}})...)
-			ms = append(ms, columnMocks("dbo", "items", [][]driver.Value{{"id", "int", "NO", "(NEXT VALUE FOR [dbo].[items])", nil, 10, 0, 0}, {"v", "int", "YES", nil, nil, 10, 0, 0}})...)
-			ms = append(ms, columnMocks("dbo", "amounts", [][]driver.Value{{"id", "decimal", "NO", "(NEXT VALUE FOR [dbo].[order_seq])", nil, 18, 0, 0}, {"v", "int", "YES", nil, nil, 10, 0, 0}})...)
+			ms = append(ms, columnMocks("sales", "invoices", [][]driver.Value{intCol, {"v", "int", "YES", nil, nil, 10, 0, 0, nil}})...)
+			ms = append(ms, columnMocks("dbo", "items", [][]driver.Value{{"id", "int", "NO", "(NEXT VALUE FOR [dbo].[items])", nil, 10, 0, 0, nil}, {"v", "int", "YES", nil, nil, 10, 0, 0, nil}})...)
+			ms = append(ms, columnMocks("dbo", "amounts", [][]driver.Value{{"id", "decimal", "NO", "(NEXT VALUE FOR [dbo].[order_seq])", nil, 18, 0, 0, nil}, {"v", "int", "YES", nil, nil, 10, 0, 0, nil}})...)
 			isi := InfoSchemaImpl{"testdb", mkMockDB(t, ms)}
 
 			conv := internal.MakeConv()

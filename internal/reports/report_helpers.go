@@ -566,6 +566,12 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 						Description: fmt.Sprintf("Table '%s': Column '%s' is an identity primary key of type %s (mapped to %s), while Spanner identity columns must be INT64. An INT64 identity column was added as the primary key, and the source primary key columns are kept with a unique index. To use '%s' as the identity primary key instead, change its type to INT64, set Auto-Generation to IDENTITY, make it the primary key and drop the added primary key column", conv.SpSchema[tableId].Name, spColName, srcColType, spColType, spColName),
 					}
 					l = append(l, toAppend)
+				case internal.CollationNotMigrated:
+					toAppend := Issue{
+						Category:    IssueDB[i].Category,
+						Description: fmt.Sprintf("Table '%s': Column '%s' has the collation %s in the source, which is not migrated. %s", conv.SpSchema[tableId].Name, spColName, srcSchema.ColDefs[colId].Collation, IssueDB[i].Brief),
+					}
+					l = append(l, toAppend)
 				case internal.SequenceCreated:
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
@@ -963,6 +969,8 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.ForeignKeyDeferrableNotSupported: {Brief: "Spanner does not support deferrable foreign keys, so it will be enforced immediately", Severity: warning, Category: "FOREIGN_KEY_DEFERRABLE_NOT_SUPPORTED"},
 	internal.DisabledObjectSkipped: {Brief: "is disabled, not validated or unusable in the source database and has been skipped", Severity: warning, Category: "DISABLED_OBJECT_SKIPPED",
 		CategoryDescription: "Disabled, not validated or unusable source database objects were skipped"},
+	internal.CollationNotMigrated: {Brief: "Spanner has no column collation and compares and sorts strings by their bytes, so comparisons and ordering on this column can differ from the source (e.g. a case-insensitive match no longer matches)", Severity: warning, Category: "COLLATION_NOT_MIGRATED",
+		CategoryDescription: "Source column collation was not migrated"},
 	internal.PGBytesLengthNotSupported: {Brief: "Spanner PostgreSQL bytea has no length, so the source length limit is not enforced", Severity: warning, Category: "PG_BYTES_LENGTH_NOT_SUPPORTED"},
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",

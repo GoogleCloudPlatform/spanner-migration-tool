@@ -63,6 +63,11 @@ type Column struct {
 	AutoGen         ddl.AutoGenCol
 	DefaultValue    ddl.DefaultValue
 	GeneratedColumn ddl.GeneratedColumn
+	// Collation is the source collation of the column when it changes how the
+	// column's values compare or sort (e.g. a case-insensitive collation).
+	// Spanner has no column collation and compares strings by their bytes, so
+	// the collation is not migrated and is reported. Empty otherwise.
+	Collation string `json:",omitempty"`
 }
 
 // ForeignKey represents a foreign key.

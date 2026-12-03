@@ -90,11 +90,11 @@ func TestProcessSchema(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"dbo", "user"},
-			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity"},
+			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity", "explicit_collation"},
 			rows: [][]driver.Value{
-				{"user_id", "text", "NO", nil, nil, nil, nil, 0},
-				{"name", "text", "NO", nil, nil, nil, nil, 0},
-				{"ref", "bigint", "YES", nil, nil, nil, nil, 0}},
+				{"user_id", "text", "NO", nil, nil, nil, nil, 0, nil},
+				{"name", "text", "NO", nil, nil, nil, nil, 0, nil},
+				{"ref", "bigint", "YES", nil, nil, nil, nil, 0, nil}},
 		},
 		// db call to fetch index happens after fetching of column
 		{
@@ -140,45 +140,45 @@ func TestProcessSchema(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"dbo", "test"},
-			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity"},
+			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity", "explicit_collation"},
 			rows: [][]driver.Value{
-				{"Id", "int", "NO", nil, nil, 10, 0, 1},
-				{"BigInt", "bigint", "YES", nil, nil, 19, 0, 0},
-				{"Binary", "binary", "YES", nil, 50, nil, nil, 0},
-				{"Bit", "bit", "YES", nil, nil, nil, nil, 0},
-				{"Char", "char", "YES", nil, 10, nil, nil, 0},
-				{"Date", "date", "YES", nil, nil, nil, nil, 0},
-				{"DateTime", "datetime", "YES", nil, nil, nil, nil, 0},
-				{"DateTime2", "datetime2", "YES", nil, nil, nil, nil, 0},
-				{"DateTimeOffset", "datetimeoffset", "YES", nil, nil, nil, nil, 0},
-				{"Decimal", "decimal", "YES", nil, nil, 18, 9, 0},
-				{"Float", "float", "YES", nil, nil, 53, nil, 0},
-				{"Geography", "geography", "YES", nil, -1, nil, nil, 0},
-				{"Geometry", "geometry", "YES", nil, -1, nil, nil, 0},
-				{"HierarchyId", "hierarchyid", "YES", nil, 892, nil, nil, 0},
-				{"Image", "image", "YES", nil, 2147483647, nil, nil, 0},
-				{"Int", "int", "YES", nil, nil, 10, 0, 0},
-				{"Money", "money", "YES", nil, nil, 19, 4, 0},
-				{"NChar", "nchar", "YES", nil, 10, nil, nil, 0},
-				{"NText", "ntext", "YES", nil, 1073741823, nil, nil, 0},
-				{"Numeric", "numeric", "YES", nil, nil, 18, 17, 0},
-				{"NVarChar", "nvarchar", "YES", nil, 50, nil, nil, 0},
-				{"NVarCharMax", "nvarchar", "YES", nil, -1, nil, nil, 0},
-				{"Real", "real", "YES", nil, nil, 24, nil, 0},
-				{"SmallDateTime", "smalldatetime", "YES", nil, nil, nil, nil, 0},
-				{"SmallInt", "smallint", "YES", nil, nil, 5, 0, 0},
-				{"SmallMoney", "smallmoney", "YES", nil, nil, 10, 4, 0},
-				{"SQLVariant", "sql_variant", "YES", nil, 0, nil, nil, 0},
-				{"Text", "text", "YES", nil, 2147483647, nil, nil, 0},
-				{"Time", "time", "YES", nil, nil, nil, nil, 0},
-				{"TimeStamp", "timestamp", "YES", nil, nil, nil, nil, 0},
-				{"TinyInt", "tinyint", "YES", nil, nil, 3, 0, 0},
-				{"UniqueIdentifier", "uniqueidentifier", "YES", nil, nil, nil, nil, 0},
-				{"VarBinary", "varbinary", "YES", nil, 50, nil, nil, 0},
-				{"VarBinaryMax", "varbinary", "YES", nil, -1, nil, nil, 0},
-				{"VarChar", "varchar", "YES", nil, 50, nil, nil, 0},
-				{"VarCharMax", "varchar", "YES", nil, -1, nil, nil, 0},
-				{"Xml", "xml", "YES", nil, -1, nil, nil, 0},
+				{"Id", "int", "NO", nil, nil, 10, 0, 1, nil},
+				{"BigInt", "bigint", "YES", nil, nil, 19, 0, 0, nil},
+				{"Binary", "binary", "YES", nil, 50, nil, nil, 0, nil},
+				{"Bit", "bit", "YES", nil, nil, nil, nil, 0, nil},
+				{"Char", "char", "YES", nil, 10, nil, nil, 0, nil},
+				{"Date", "date", "YES", nil, nil, nil, nil, 0, nil},
+				{"DateTime", "datetime", "YES", nil, nil, nil, nil, 0, nil},
+				{"DateTime2", "datetime2", "YES", nil, nil, nil, nil, 0, nil},
+				{"DateTimeOffset", "datetimeoffset", "YES", nil, nil, nil, nil, 0, nil},
+				{"Decimal", "decimal", "YES", nil, nil, 18, 9, 0, nil},
+				{"Float", "float", "YES", nil, nil, 53, nil, 0, nil},
+				{"Geography", "geography", "YES", nil, -1, nil, nil, 0, nil},
+				{"Geometry", "geometry", "YES", nil, -1, nil, nil, 0, nil},
+				{"HierarchyId", "hierarchyid", "YES", nil, 892, nil, nil, 0, nil},
+				{"Image", "image", "YES", nil, 2147483647, nil, nil, 0, nil},
+				{"Int", "int", "YES", nil, nil, 10, 0, 0, nil},
+				{"Money", "money", "YES", nil, nil, 19, 4, 0, nil},
+				{"NChar", "nchar", "YES", nil, 10, nil, nil, 0, nil},
+				{"NText", "ntext", "YES", nil, 1073741823, nil, nil, 0, nil},
+				{"Numeric", "numeric", "YES", nil, nil, 18, 17, 0, nil},
+				{"NVarChar", "nvarchar", "YES", nil, 50, nil, nil, 0, nil},
+				{"NVarCharMax", "nvarchar", "YES", nil, -1, nil, nil, 0, nil},
+				{"Real", "real", "YES", nil, nil, 24, nil, 0, nil},
+				{"SmallDateTime", "smalldatetime", "YES", nil, nil, nil, nil, 0, nil},
+				{"SmallInt", "smallint", "YES", nil, nil, 5, 0, 0, nil},
+				{"SmallMoney", "smallmoney", "YES", nil, nil, 10, 4, 0, nil},
+				{"SQLVariant", "sql_variant", "YES", nil, 0, nil, nil, 0, nil},
+				{"Text", "text", "YES", nil, 2147483647, nil, nil, 0, nil},
+				{"Time", "time", "YES", nil, nil, nil, nil, 0, nil},
+				{"TimeStamp", "timestamp", "YES", nil, nil, nil, nil, 0, nil},
+				{"TinyInt", "tinyint", "YES", nil, nil, 3, 0, 0, nil},
+				{"UniqueIdentifier", "uniqueidentifier", "YES", nil, nil, nil, nil, 0, nil},
+				{"VarBinary", "varbinary", "YES", nil, 50, nil, nil, 0, nil},
+				{"VarBinaryMax", "varbinary", "YES", nil, -1, nil, nil, 0, nil},
+				{"VarChar", "varchar", "YES", nil, 50, nil, nil, 0, nil},
+				{"VarCharMax", "varchar", "YES", nil, -1, nil, nil, 0, nil},
+				{"Xml", "xml", "YES", nil, -1, nil, nil, 0, nil},
 			},
 		},
 		// db call to fetch index happens after fetching of column
@@ -232,11 +232,11 @@ func TestProcessSchema(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"dbo", "cart"},
-			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity"},
+			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity", "explicit_collation"},
 			rows: [][]driver.Value{
-				{"productid", "text", "NO", nil, nil, nil, nil, 0},
-				{"userid", "text", "NO", nil, nil, nil, nil, 0},
-				{"quantity", "bigint", "YES", nil, nil, 64, 0, 0}},
+				{"productid", "text", "NO", nil, nil, nil, nil, 0, nil},
+				{"userid", "text", "NO", nil, nil, nil, nil, 0, nil},
+				{"quantity", "bigint", "YES", nil, nil, 64, 0, 0, nil}},
 		},
 		// db call to fetch index happens after fetching of column
 		{
@@ -288,10 +288,10 @@ func TestProcessSchema(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"production", "product"},
-			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity"},
+			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity", "explicit_collation"},
 			rows: [][]driver.Value{
-				{"product_id", "text", "NO", nil, nil, nil, nil, 0},
-				{"product_name", "text", "NO", nil, nil, nil, nil, 0},
+				{"product_id", "text", "NO", nil, nil, nil, nil, 0, nil},
+				{"product_name", "text", "NO", nil, nil, nil, nil, 0, nil},
 			},
 		},
 		// db call to fetch index happens after fetching of column
@@ -339,11 +339,11 @@ func TestProcessSchema(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"dbo", "test_ref"},
-			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity"},
+			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity", "explicit_collation"},
 			rows: [][]driver.Value{
-				{"ref_id", "bigint", "NO", nil, nil, 64, 0, 0},
-				{"ref_txt", "text", "NO", nil, nil, nil, nil, 0},
-				{"abc", "text", "NO", nil, nil, nil, nil, 0},
+				{"ref_id", "bigint", "NO", nil, nil, 64, 0, 0, nil},
+				{"ref_txt", "text", "NO", nil, nil, nil, nil, 0, nil},
+				{"abc", "text", "NO", nil, nil, nil, nil, 0, nil},
 			},
 		},
 		// db call to fetch index happens after fetching of column
@@ -720,20 +720,20 @@ func TestGetColumns_DefaultsAndComputed(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"dbo", "computed_test"},
-			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity"},
+			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity", "explicit_collation"},
 			rows: [][]driver.Value{
-				{"col1", "int", "NO", "((10))", nil, 10, 0, 0},
-				{"col2", "int", "YES", nil, nil, 10, 0, 0},
-				{"status", "varchar", "YES", "('pending')", 20, nil, nil, 0},
-				{"virtual_col", "int", "YES", nil, nil, 10, 0, 0},
-				{"stored_col", "int", "YES", nil, nil, 10, 0, 0},
-				{"created", "datetime", "YES", "(getdate())", nil, nil, nil, 0},
-				{"label", "varchar", "YES", "(upper('a'))", 5, nil, nil, 0},
-				{"day", "date", "YES", "(getdate())", nil, nil, nil, 0},
-				{"flag", "bit", "NO", "((1))", nil, nil, nil, 0},
-				{"v_null", "varchar", "YES", "(NULL)", 10, nil, nil, 0},
-				{"i_null", "int", "YES", "(NULL)", nil, 10, 0, 0},
-				{"v_null_text", "varchar", "YES", "('NULL')", 10, nil, nil, 0},
+				{"col1", "int", "NO", "((10))", nil, 10, 0, 0, nil},
+				{"col2", "int", "YES", nil, nil, 10, 0, 0, nil},
+				{"status", "varchar", "YES", "('pending')", 20, nil, nil, 0, nil},
+				{"virtual_col", "int", "YES", nil, nil, 10, 0, 0, nil},
+				{"stored_col", "int", "YES", nil, nil, 10, 0, 0, nil},
+				{"created", "datetime", "YES", "(getdate())", nil, nil, nil, 0, nil},
+				{"label", "varchar", "YES", "(upper('a'))", 5, nil, nil, 0, nil},
+				{"day", "date", "YES", "(getdate())", nil, nil, nil, 0, nil},
+				{"flag", "bit", "NO", "((1))", nil, nil, nil, 0, nil},
+				{"v_null", "varchar", "YES", "(NULL)", 10, nil, nil, 0, nil},
+				{"i_null", "int", "YES", "(NULL)", nil, 10, 0, 0, nil},
+				{"v_null_text", "varchar", "YES", "('NULL')", 10, nil, nil, 0, nil},
 			},
 		},
 	}
@@ -801,13 +801,13 @@ func TestGetColumns_DefaultsPostgreSQLDialect(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"dbo", "defaults_pg"},
-			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity"},
+			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity", "explicit_collation"},
 			rows: [][]driver.Value{
-				{"created", "datetime2", "YES", "(sysdatetime())", nil, nil, nil, 0},
-				{"day", "date", "YES", "(getdate())", nil, nil, nil, 0},
-				{"flag", "bit", "NO", "((0))", nil, nil, nil, 0},
-				{"label", "varchar", "YES", "(upper('a'))", 5, nil, nil, 0},
-				{"status", "nvarchar", "YES", "(N'pending')", 20, nil, nil, 0},
+				{"created", "datetime2", "YES", "(sysdatetime())", nil, nil, nil, 0, nil},
+				{"day", "date", "YES", "(getdate())", nil, nil, nil, 0, nil},
+				{"flag", "bit", "NO", "((0))", nil, nil, nil, 0, nil},
+				{"label", "varchar", "YES", "(upper('a'))", 5, nil, nil, 0, nil},
+				{"status", "nvarchar", "YES", "(N'pending')", 20, nil, nil, 0, nil},
 			},
 		},
 	}
@@ -824,6 +824,44 @@ func TestGetColumns_DefaultsPostgreSQLDialect(t *testing.T) {
 		c := colDefs[colIds[i]]
 		assert.True(t, c.DefaultValue.IsPresent, c.Name)
 		assert.Equal(t, w, c.DefaultValue.Value.Statement, c.Name)
+	}
+}
+
+// TestGetColumns_Collation checks that a column declared with a collation other
+// than the database default keeps it in the source schema, so that it can be
+// reported, unless the collation is binary (compares like Spanner).
+func TestGetColumns_Collation(t *testing.T) {
+	ms := []mockSpec{
+		{
+			query: "SELECT (.+) FROM sys.computed_columns (.+)",
+			args:  []driver.Value{"dbo", "items"},
+			cols:  []string{"name", "definition", "is_persisted"},
+			rows:  [][]driver.Value{},
+		},
+		{
+			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
+			args:  []driver.Value{"dbo", "items"},
+			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity", "explicit_collation"},
+			rows: [][]driver.Value{
+				{"id", "int", "NO", nil, nil, 10, 0, 0, nil},
+				{"code", "char", "YES", nil, 10, nil, nil, 0, "Cyrillic_General_CI_AS"},
+				{"title", "varchar", "YES", nil, 30, nil, nil, 0, "Cyrillic_General_CI_AS"},
+				{"note", "varchar", "YES", nil, 30, nil, nil, 0, nil},
+				{"tag", "varchar", "YES", nil, 30, nil, nil, 0, "Latin1_General_BIN2"},
+				{"tag_utf8", "varchar", "YES", nil, 30, nil, nil, 0, "Latin1_General_100_BIN2_UTF8"},
+			},
+		},
+	}
+	db := mkMockDB(t, ms)
+	conv := internal.MakeConv()
+	isi := InfoSchemaImpl{"testdb", db}
+	colDefs, colIds, err := isi.GetColumns(conv, common.SchemaAndName{Schema: "dbo", Name: "items"}, nil, nil)
+	assert.NoError(t, err)
+	if assert.Equal(t, 6, len(colIds)) {
+		want := []string{"", "Cyrillic_General_CI_AS", "Cyrillic_General_CI_AS", "", "", ""}
+		for i, w := range want {
+			assert.Equal(t, w, colDefs[colIds[i]].Collation, colDefs[colIds[i]].Name)
+		}
 	}
 }
 
@@ -1111,7 +1149,7 @@ func columnMocks(schemaName, table string, rows [][]driver.Value) []mockSpec {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{schemaName, table},
-			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity"},
+			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity", "explicit_collation"},
 			rows:  rows,
 		},
 	}
@@ -1121,12 +1159,12 @@ func columnMocks(schemaName, table string, rows [][]driver.Value) []mockSpec {
 // sequence, and the sequence is recorded once even if several columns use it.
 func TestGetColumns_SequenceDefault(t *testing.T) {
 	ms := columnMocks("dbo", "items", [][]driver.Value{
-		{"id", "int", "NO", "(NEXT VALUE FOR [dbo].[items_seq])", nil, 10, 0, 0},
-		{"alt_id", "bigint", "YES", "(NEXT VALUE FOR items_seq)", nil, 19, 0, 0},
-		{"amount", "decimal", "YES", "(NEXT VALUE FOR [dbo].[amount_seq])", nil, 18, 0, 0},
-		{"big", "decimal", "YES", "(NEXT VALUE FOR [dbo].[amount_seq])", nil, 38, 0, 0},
-		{"price", "decimal", "YES", "(NEXT VALUE FOR [dbo].[amount_seq])", nil, 10, 2, 0},
-		{"v", "int", "YES", nil, nil, 10, 0, 0},
+		{"id", "int", "NO", "(NEXT VALUE FOR [dbo].[items_seq])", nil, 10, 0, 0, nil},
+		{"alt_id", "bigint", "YES", "(NEXT VALUE FOR items_seq)", nil, 19, 0, 0, nil},
+		{"amount", "decimal", "YES", "(NEXT VALUE FOR [dbo].[amount_seq])", nil, 18, 0, 0, nil},
+		{"big", "decimal", "YES", "(NEXT VALUE FOR [dbo].[amount_seq])", nil, 38, 0, 0, nil},
+		{"price", "decimal", "YES", "(NEXT VALUE FOR [dbo].[amount_seq])", nil, 10, 2, 0, nil},
+		{"v", "int", "YES", nil, nil, 10, 0, 0, nil},
 	})
 	ms = append(ms, sequenceMocks([][]driver.Value{{"dbo", "items_seq"}, {"dbo", "amount_seq"}, {"dbo", "unused_seq"}}, [][]driver.Value{{"items"}})...)
 	db := mkMockDB(t, ms)
@@ -1170,7 +1208,7 @@ func TestProcessSchema_ForeignKeyActionsDisabledObjectsAndCheckRename(t *testing
 	ccCols := []string{"name", "definition"}
 	fkCols := []string{"TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME", "REF_COLUMN_NAME", "CONSTRAINT_NAME", "DELETE_ACTION", "UPDATE_ACTION"}
 	compCols := []string{"name", "definition", "is_persisted"}
-	colCols := []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity"}
+	colCols := []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity", "explicit_collation"}
 	ixCols := []string{"index_name", "column_name", "column_position", "is_unique", "order", "is_included_column"}
 	disCols := []string{"kind", "name"}
 	ms := []mockSpec{
@@ -1184,7 +1222,7 @@ func TestProcessSchema_ForeignKeyActionsDisabledObjectsAndCheckRename(t *testing
 		{query: "SELECT (.+) FROM sys.check_constraints (.+)", args: []driver.Value{"dbo", "parent"}, cols: ccCols},
 		{query: "SELECT (.+) FROM sys.foreign_keys AS FK (.+)", args: []driver.Value{"dbo", "parent"}, cols: fkCols},
 		{query: "SELECT (.+) FROM sys.computed_columns (.+)", args: []driver.Value{"dbo", "parent"}, cols: compCols},
-		{query: "SELECT (.+) FROM information_schema.COLUMNS (.+)", args: []driver.Value{"dbo", "parent"}, cols: colCols, rows: [][]driver.Value{{"id", "int", "NO", nil, nil, 10, 0, 0}}},
+		{query: "SELECT (.+) FROM information_schema.COLUMNS (.+)", args: []driver.Value{"dbo", "parent"}, cols: colCols, rows: [][]driver.Value{{"id", "int", "NO", nil, nil, 10, 0, 0, nil}}},
 		{query: "SELECT (.+) FROM sys.indexes (.+)", args: []driver.Value{"parent", "dbo"}, cols: ixCols},
 		{query: "SELECT (.+) FROM sys.foreign_keys fk (.+)", args: []driver.Value{"dbo", "parent"}, cols: disCols},
 		// child: three foreign keys with actions, a CHECK whose name needs fixing,
@@ -1201,11 +1239,11 @@ func TestProcessSchema_ForeignKeyActionsDisabledObjectsAndCheckRename(t *testing
 		{query: "SELECT (.+) FROM sys.computed_columns (.+)", args: []driver.Value{"dbo", "child"}, cols: compCols},
 		{query: "SELECT (.+) FROM information_schema.COLUMNS (.+)", args: []driver.Value{"dbo", "child"}, cols: colCols,
 			rows: [][]driver.Value{
-				{"id", "int", "NO", nil, nil, 10, 0, 0},
-				{"p1", "int", "YES", nil, nil, 10, 0, 0},
-				{"p2", "int", "YES", nil, nil, 10, 0, 0},
-				{"p3", "int", "YES", nil, nil, 10, 0, 0},
-				{"qty", "int", "YES", nil, nil, 10, 0, 0},
+				{"id", "int", "NO", nil, nil, 10, 0, 0, nil},
+				{"p1", "int", "YES", nil, nil, 10, 0, 0, nil},
+				{"p2", "int", "YES", nil, nil, 10, 0, 0, nil},
+				{"p3", "int", "YES", nil, nil, 10, 0, 0, nil},
+				{"qty", "int", "YES", nil, nil, 10, 0, 0, nil},
 			}},
 		{query: "SELECT (.+) FROM sys.indexes (.+)", args: []driver.Value{"child", "dbo"}, cols: ixCols},
 		{query: "SELECT (.+) FROM sys.foreign_keys fk (.+)", args: []driver.Value{"dbo", "child"}, cols: disCols,

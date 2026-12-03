@@ -218,6 +218,17 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 		hasIdentityColumn = 0
 	}
 
+	// ALL_TAB_COLS.COLLATION (column-level collation) exists from Oracle 12.2.
+	var hasCollationColumn int
+	err = isi.Db.QueryRow("SELECT COUNT(*) FROM all_tab_cols WHERE table_name = 'ALL_TAB_COLS' AND column_name = 'COLLATION'").Scan(&hasCollationColumn)
+	if err != nil {
+		hasCollationColumn = 0
+	}
+	collationCol := "NULL AS COLLATION"
+	if hasCollationColumn > 0 {
+		collationCol = "COLLATION"
+	}
+
 	var q string
 	// CHAR_LENGTH (declared length in characters) is used instead of DATA_LENGTH
 	// (length in bytes) so that VARCHAR2(n CHAR), NVARCHAR2(n), NCHAR(n) etc. map
@@ -231,15 +242,15 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 	// This matches the MySQL and PostgreSQL sources (information_schema.COLUMNS), while
 	// keeping ALL_TAB_COLS for VIRTUAL_COLUMN and preserving user INVISIBLE columns (12c+).
 	if hasIdentityColumn > 0 {
-		q = fmt.Sprintf(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, IDENTITY_COLUMN, VIRTUAL_COLUMN 
+		q = fmt.Sprintf(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, IDENTITY_COLUMN, VIRTUAL_COLUMN, %s 
 		FROM ALL_TAB_COLS 
 		WHERE OWNER = :1 AND TABLE_NAME IN (%s) AND USER_GENERATED = 'YES' 
-		ORDER BY TABLE_NAME, COLUMN_ID`, strings.Join(placeholders, ","))
+		ORDER BY TABLE_NAME, COLUMN_ID`, collationCol, strings.Join(placeholders, ","))
 	} else {
-		q = fmt.Sprintf(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, 'NO' AS IDENTITY_COLUMN, VIRTUAL_COLUMN 
+		q = fmt.Sprintf(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, 'NO' AS IDENTITY_COLUMN, VIRTUAL_COLUMN, %s 
 		FROM ALL_TAB_COLS 
 		WHERE OWNER = :1 AND TABLE_NAME IN (%s) AND HIDDEN_COLUMN = 'NO' 
-		ORDER BY TABLE_NAME, COLUMN_ID`, strings.Join(placeholders, ","))
+		ORDER BY TABLE_NAME, COLUMN_ID`, collationCol, strings.Join(placeholders, ","))
 	}
 
 	rows, err := isi.Db.Query(q, args...)
@@ -253,10 +264,10 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 
 	for rows.Next() {
 		var tableName, colName, dataType, isNullable, identityCol, virtualCol string
-		var colDefault sql.NullString
+		var colDefault, collation sql.NullString
 		var colLength, numericPrecision, numericScale sql.NullInt64
 
-		err := rows.Scan(&tableName, &colName, &dataType, &isNullable, &colDefault, &colLength, &numericPrecision, &numericScale, &identityCol, &virtualCol)
+		err := rows.Scan(&tableName, &colName, &dataType, &isNullable, &colDefault, &colLength, &numericPrecision, &numericScale, &identityCol, &virtualCol, &collation)
 		if err != nil {
 			continue
 		}
@@ -272,11 +283,12 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 		}
 
 		c := schema.Column{
-			Id:      colId,
-			Name:    colName,
-			Type:    toType(dataType, colLength, numericPrecision, numericScale),
-			NotNull: isNullable == "N",
-			AutoGen: colAutoGen,
+			Id:        colId,
+			Name:      colName,
+			Type:      toType(dataType, colLength, numericPrecision, numericScale),
+			NotNull:   isNullable == "N",
+			AutoGen:   colAutoGen,
+			Collation: nonBinaryCollation(collation),
 		}
 
 		// DATA_DEFAULT holds the sequence nextval for identity columns and the
@@ -332,6 +344,19 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 		}
 	}
 	return result, nil
+}
+
+// nonBinaryCollation returns the collation of a column (ALL_TAB_COLS.COLLATION)
+// if it compares values differently from Spanner, which compares strings by
+// their bytes, and "" otherwise. BINARY and the default USING_NLS_COMP (BINARY
+// unless NLS_COMP is changed) compare by bytes; any other collation, such as
+// BINARY_CI or a linguistic collation, does not.
+func nonBinaryCollation(collation sql.NullString) string {
+	c := strings.ToUpper(strings.TrimSpace(collation.String))
+	if !collation.Valid || c == "" || c == "BINARY" || c == "USING_NLS_COMP" {
+		return ""
+	}
+	return c
 }
 
 // toType builds the source schema type of a column. length is the declared length
