@@ -288,6 +288,17 @@ func ResolveRefs(conv *Conv) {
 	}
 }
 
+// ForeignKeyTypesMatch reports whether Spanner accepts a foreign key between a
+// column of type child and the column of type parent it references: both must
+// have the same type (lengths are not compared), and the PostgreSQL dialect
+// does not support NUMERIC in foreign keys.
+func ForeignKeyTypesMatch(spDialect string, child, parent ddl.Type) bool {
+	if child.Name != parent.Name || child.IsArray != parent.IsArray {
+		return false
+	}
+	return spDialect != constants.DIALECT_POSTGRESQL || child.Name != ddl.Numeric
+}
+
 // resolveFks returns resolved version of fks.
 // Foreign key constraints that can't be resolved are dropped.
 func resolveFks(conv *Conv, table string, fks []ddl.Foreignkey) []ddl.Foreignkey {
