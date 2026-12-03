@@ -15,6 +15,7 @@
 package internal
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
@@ -512,6 +513,34 @@ func TestGetSpannerID(t *testing.T) {
 	for _, tc := range basicTests {
 		spKeyName := GetSpannerValidName(conv, tc.srcKeyName)
 		assert.Equal(t, tc.spKeyName, spKeyName, tc.name)
+	}
+}
+
+// Spanner reserves the index name PRIMARY_KEY in any letter case (#1485).
+func TestToSpannerIndexNameReserved(t *testing.T) {
+	conv := MakeConv()
+	tests := []struct {
+		name        string // Name of test.
+		srcName     string // Source index name.
+		spName      string // Expected Spanner index name.
+		isIndexName bool   // Whether srcName is an index name.
+	}{
+		{"Reserved name", "primary_key", "primary_key_0", true},
+		{"Reserved name in upper case", "PRIMARY_KEY", "PRIMARY_KEY_1", true},
+		{"Reserved name in mixed case", "Primary_Key", "Primary_Key_2", true},
+		{"Bad name fixed to reserved name", "primary-key", "primary_key_3", true},
+		{"Similar name", "primary_keys", "primary_keys", true},
+		{"Table name is not reserved", "primary_key", "primary_key", false},
+	}
+	for _, tc := range tests {
+		var spName string
+		if tc.isIndexName {
+			spName = ToSpannerIndexName(conv, tc.srcName)
+		} else {
+			spName = GetSpannerValidName(conv, tc.srcName)
+		}
+		assert.Equal(t, tc.spName, spName, tc.name)
+		assert.False(t, tc.isIndexName && strings.EqualFold(spName, "PRIMARY_KEY"), tc.name)
 	}
 }
 
