@@ -41,6 +41,7 @@ import (
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/expressions_api"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/logger"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/schema"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/spanner/ddl"
 )
@@ -98,6 +99,7 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDL(conv *internal.Conv, toddl ToD
 	if attributes.IsSharded {
 		conv.AddShardIdColumn()
 	}
+	skipIndexesOverKeyLimit(conv, tableIds)
 
 	if ss.DdlV != nil && conv.SpProjectId != "" && conv.SpInstanceId != "" {
 		// Process and verify Spanner DDL expressions
@@ -626,6 +628,38 @@ func cvtPrimaryKeys(srcKeys []schema.Key) []ddl.IndexKey {
 		spKeys = append(spKeys, ddl.IndexKey{ColId: k.ColId, Desc: k.Desc, Order: k.Order})
 	}
 	return spKeys
+}
+
+// skipIndexesOverKeyLimit drops the indexes whose key has more columns than
+// Spanner allows, and reports them. Spanner appends the primary key columns
+// of the table that are not already in the index key, and counts them
+// towards the limit, so this runs once the primary keys are final.
+func skipIndexesOverKeyLimit(conv *internal.Conv, tableIds []string) {
+	for _, id := range tableIds {
+		spTable, ok := conv.SpSchema[id]
+		if !ok || len(spTable.Indexes) == 0 {
+			continue
+		}
+		var indexes []ddl.CreateIndex
+		for _, index := range spTable.Indexes {
+			keyCols := make(map[string]bool)
+			for _, key := range index.Keys {
+				keyCols[key.ColId] = true
+			}
+			for _, key := range spTable.PrimaryKeys {
+				keyCols[key.ColId] = true
+			}
+			if len(keyCols) <= ddl.MaxKeyColumns {
+				indexes = append(indexes, index)
+				continue
+			}
+			msg := fmt.Sprintf("Skipping index %s on table %s: its key has %d columns, counting the primary key columns that Spanner adds to the index key, but Spanner allows at most %d", index.Name, spTable.Name, len(keyCols), ddl.MaxKeyColumns)
+			logger.Log.Warn(msg)
+			conv.Unexpected(msg)
+		}
+		spTable.Indexes = indexes
+		conv.SpSchema[id] = spTable
+	}
 }
 
 func appendTableLevelIssue(conv *internal.Conv, tableId string, issue internal.SchemaIssue) {
