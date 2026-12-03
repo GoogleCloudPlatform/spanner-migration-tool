@@ -712,6 +712,10 @@ func (isi InfoSchemaImpl) GetIndexes(conv *internal.Conv, table common.SchemaAnd
 	//   - an index that references a column not present in colNameIdMap (e.g. a
 	//     HIDDEN temporal period column filtered out by GetColumns).
 	skipped := make(map[string]bool)
+	// Filters are reported after all rows are read, since whether Spanner
+	// keeps one depends on the index's key columns.
+	filters := make(map[string]string)
+	keyColumns := make(map[string][]string)
 	for rows.Next() {
 		if err := rows.Scan(&name, &column, &isUnique, &collation, &isStored, &typeDesc, &isDisabled, &filterDefinition); err != nil {
 			conv.Unexpected(fmt.Sprintf("Can't scan: %v", err))
@@ -736,11 +740,7 @@ func (isi InfoSchemaImpl) GetIndexes(conv *internal.Conv, table common.SchemaAnd
 				skipped[name] = true
 				conv.Unexpected(fmt.Sprintf("Skipping index %s on table %s.%s: it is disabled in the source database", name, table.Schema, table.Name))
 			case filterDefinition.Valid && filter != "":
-				msg := fmt.Sprintf("Index %s on table %s.%s has the filter %s, which is not migrated: the Spanner index covers all rows", name, table.Schema, table.Name, filter)
-				if indexMap[name].Unique {
-					msg += ", so as a unique index it can reject rows that the source allowed"
-				}
-				conv.Unexpected(msg)
+				filters[name] = filter
 			}
 		}
 		if skipped[name] {
@@ -756,6 +756,7 @@ func (isi InfoSchemaImpl) GetIndexes(conv *internal.Conv, table common.SchemaAnd
 		}
 		index := indexMap[name]
 		if isStored == "false" || isStored == "0" {
+			keyColumns[name] = append(keyColumns[name], column)
 			index.Keys = append(index.Keys, schema.Key{
 				ColId: colId,
 				Desc:  (collation == "true" || collation == "1" || collation == "DESC")})
@@ -765,6 +766,23 @@ func (isi InfoSchemaImpl) GetIndexes(conv *internal.Conv, table common.SchemaAnd
 		indexMap[name] = index
 	}
 	for _, k := range indexNames {
+		filter, ok := filters[k]
+		if !ok {
+			continue
+		}
+		// In the PostgreSQL dialect, Spanner keeps a unique index's
+		// WHERE <col> IS NOT NULL filter on its key columns, so a source
+		// filter that only excludes rows with NULL keys is not lost.
+		if !skipped[k] && indexMap[k].Unique && conv.SpDialect == constants.DIALECT_POSTGRESQL && isNotNullFilterOnColumns(filter, keyColumns[k]) {
+			continue
+		}
+		msg := fmt.Sprintf("Index %s on table %s.%s has the filter %s, which is not migrated: the Spanner index covers all rows", k, table.Schema, table.Name, filter)
+		if indexMap[k].Unique {
+			msg += ", so as a unique index it can reject rows that the source allowed"
+		}
+		conv.Unexpected(msg)
+	}
+	for _, k := range indexNames {
 		if skipped[k] || len(indexMap[k].Keys) == 0 {
 			continue
 		}
@@ -772,6 +790,34 @@ func (isi InfoSchemaImpl) GetIndexes(conv *internal.Conv, table common.SchemaAnd
 	}
 	isi.reportFullTextIndex(conv, table)
 	return indexes, nil
+}
+
+// notNullTermRegex matches one term of a filter_definition such as
+// ([a] IS NOT NULL AND [b] IS NOT NULL), as SQL Server normalizes it.
+var notNullTermRegex = regexp.MustCompile(`(?i)^\[((?:[^\]]|\]\])+)\]\s+IS\s+NOT\s+NULL$`)
+
+var andRegex = regexp.MustCompile(`(?i)\s+AND\s+`)
+
+// isNotNullFilterOnColumns reports whether filter is a conjunction of
+// <col> IS NOT NULL terms that names exactly the given columns.
+func isNotNullFilterOnColumns(filter string, columns []string) bool {
+	want := make(map[string]bool)
+	for _, c := range columns {
+		want[c] = true
+	}
+	got := make(map[string]bool)
+	for _, term := range andRegex.Split(trimOuterParens(filter), -1) {
+		m := notNullTermRegex.FindStringSubmatch(trimOuterParens(term))
+		if m == nil {
+			return false
+		}
+		col := strings.ReplaceAll(m[1], "]]", "]")
+		if !want[col] {
+			return false
+		}
+		got[col] = true
+	}
+	return len(got) == len(want)
 }
 
 // reportFullTextIndex reports the table's full-text index, if any, as skipped.
