@@ -736,6 +736,19 @@ func (isi InfoSchemaImpl) GetIndexesBatch(conv *internal.Conv, tables []common.S
 			continue
 		}
 
+		if _, ok := indexMap[tableName]; !ok {
+			indexMap[tableName] = make(map[string]schema.Index)
+			ignoredIndexes[tableName] = make(map[string]bool)
+		}
+
+		if isUnsupportedOracleIndexType(indexType) {
+			if !ignoredIndexes[tableName][name] {
+				conv.Unexpected(fmt.Sprintf("Skipping index %s on table %s: index type %s has no Spanner equivalent", name, tableName, strings.ToUpper(strings.TrimSpace(indexType))))
+				ignoredIndexes[tableName][name] = true
+			}
+			continue
+		}
+
 		if indexStatus.String == "UNUSABLE" || funcIdxStatus.String == "DISABLED" {
 			if _, ok := disabledIndexSeen[tableName]; !ok {
 				disabledIndexSeen[tableName] = make(map[string]bool)
@@ -745,11 +758,6 @@ func (isi InfoSchemaImpl) GetIndexesBatch(conv *internal.Conv, tables []common.S
 				disabledIndexes[tableName] = append(disabledIndexes[tableName], name)
 			}
 			continue
-		}
-
-		if _, ok := indexMap[tableName]; !ok {
-			indexMap[tableName] = make(map[string]schema.Index)
-			ignoredIndexes[tableName] = make(map[string]bool)
 		}
 
 		// Resolve the index key column:
@@ -813,6 +821,19 @@ func (isi InfoSchemaImpl) GetIndexesBatch(conv *internal.Conv, tables []common.S
 		}
 	}
 	return result, nil
+}
+
+// isUnsupportedOracleIndexType reports whether an Oracle ALL_INDEXES.INDEX_TYPE
+// value represents a specialized index (such as Oracle Text, Spatial, or XML
+// domain indexes) that has no equivalent in Spanner and should be skipped
+// rather than migrated as an ordinary B-tree index.
+func isUnsupportedOracleIndexType(indexType string) bool {
+	switch strings.ToUpper(strings.TrimSpace(indexType)) {
+	case "DOMAIN", "FUNCTION-BASED DOMAIN", "CLUSTER", "LOB", "IOT - TOP", "VECTOR":
+		return true
+	default:
+		return false
+	}
 }
 
 // buildVals constructs []sql.RawBytes value containers to scan row
