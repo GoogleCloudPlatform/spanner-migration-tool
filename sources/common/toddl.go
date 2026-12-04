@@ -418,7 +418,11 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDLHelper(conv *internal.Conv, tod
 			issues = append(issues, internal.ForeignKey)
 		}
 		if srcCol.Name != colName {
-			issues = append(issues, internal.IllegalName)
+			if _, isChanged := internal.FixName(srcCol.Name); isChanged {
+				issues = append(issues, internal.IllegalName)
+			} else {
+				issues = append(issues, internal.NameCollision)
+			}
 		}
 		if srcCol.Ignored.Default {
 			issues = append(issues, internal.DefaultValue)
