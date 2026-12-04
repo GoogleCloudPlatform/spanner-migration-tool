@@ -1259,7 +1259,196 @@ func TestSchemaToSpannerDDLHelper_CaseInsensitiveColumnCollisionIssue(t *testing
 	assert.Equal(t, "Code", conv.SpSchema["t1"].ColDefs["c2"].Name)
 	assert.Equal(t, "CODE_2", conv.SpSchema["t1"].ColDefs["c3"].Name)
 	assert.Empty(t, conv.SchemaIssues["t1"].ColumnLevelIssues["c2"])
+	assert.Equal(t, []internal.SchemaIssue{internal.NameCollision}, conv.SchemaIssues["t1"].ColumnLevelIssues["c3"])
+
+	rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.ORACLE, "testdb", conv, nil, true, true)
+	if assert.Equal(t, 1, len(rep.TableReports)) && assert.Equal(t, 1, len(rep.TableReports[0].Issues)) {
+		assert.Equal(t, "Warning", rep.TableReports[0].Issues[0].IssueType)
+		assert.Equal(t, []reports.Issue{
+			{
+				Category:    "NAME_COLLISION",
+				Description: "Column 'CODE' is mapped to 'CODE_2' for table 'ITEMS' due to a case-insensitive name collision with column 'Code'. Names must be unique case-insensitively in Spanner",
+			},
+		}, rep.TableReports[0].Issues[0].IssueList)
+	}
+}
+
+func TestNameCollisionReportedForObjectsAndNotManualRenames(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SetSchemaMode()
+
+	t1 := schema.Table{
+		Name:        "Items",
+		Id:          "t1",
+		ColIds:      []string{"c1", "c2", "c3"},
+		PrimaryKeys: []schema.Key{{ColId: "c1", Order: 1}},
+		ColDefs: map[string]schema.Column{
+			"c1": {Name: "id", Id: "c1", NotNull: true, Type: schema.Type{Name: "NUMBER"}},
+			"c2": {Name: "a$b", Id: "c2", Type: schema.Type{Name: "VARCHAR2"}},
+			"c3": {Name: "a#b", Id: "c3", Type: schema.Type{Name: "VARCHAR2"}},
+		},
+		Indexes:          []schema.Index{{Id: "i1", Name: "idx_shared", Keys: []schema.Key{{ColId: "c2", Order: 1}}}},
+		ForeignKeys:      []schema.ForeignKey{{Id: "f1", Name: "fk_shared", ColIds: []string{"c2"}, ReferTableId: "t1", ReferColumnIds: []string{"c1"}, OnDelete: constants.FK_NO_ACTION, OnUpdate: constants.FK_NO_ACTION}},
+		CheckConstraints: []schema.CheckConstraint{{Id: "k1", ExprId: "e1", Name: "ck_shared", Expr: "(a_b <> '')"}},
+	}
+	t2 := schema.Table{
+		Name:        "ITEMS",
+		Id:          "t2",
+		ColIds:      []string{"d1", "d2"},
+		PrimaryKeys: []schema.Key{{ColId: "d1", Order: 1}},
+		ColDefs: map[string]schema.Column{
+			"d1": {Name: "id", Id: "d1", NotNull: true, Type: schema.Type{Name: "NUMBER"}},
+			"d2": {Name: "val", Id: "d2", Type: schema.Type{Name: "VARCHAR2"}},
+		},
+		Indexes:          []schema.Index{{Id: "i2", Name: "IDX_SHARED", Keys: []schema.Key{{ColId: "d2", Order: 1}}}},
+		ForeignKeys:      []schema.ForeignKey{{Id: "f2", Name: "fk_shared", ColIds: []string{"d2"}, ReferTableId: "t1", ReferColumnIds: []string{"c1"}, OnDelete: constants.FK_NO_ACTION, OnUpdate: constants.FK_NO_ACTION}},
+		CheckConstraints: []schema.CheckConstraint{{Id: "k2", ExprId: "e2", Name: "CK_SHARED", Expr: "(val <> '')"}},
+	}
+	conv.SrcSchema[t1.Id] = t1
+	conv.SrcSchema[t2.Id] = t2
+
+	mockToddl := new(MockToDdl)
+	mockToddl.On("ToSpannerType", mock.Anything, "", schema.Type{Name: "NUMBER"}, true).Return(ddl.Type{Name: ddl.Int64}, []internal.SchemaIssue(nil))
+	mockToddl.On("ToSpannerType", mock.Anything, "", schema.Type{Name: "VARCHAR2"}, false).Return(ddl.Type{Name: ddl.String, Len: 10}, []internal.SchemaIssue(nil))
+
+	ss := SchemaToSpannerImpl{}
+	assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, t1, false))
+	assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, t2, false))
+
+	// Illegal column names (even when colliding after FixName) still report ILLEGAL_NAME.
+	assert.Equal(t, []internal.SchemaIssue{internal.IllegalName}, conv.SchemaIssues["t1"].ColumnLevelIssues["c2"])
 	assert.Equal(t, []internal.SchemaIssue{internal.IllegalName}, conv.SchemaIssues["t1"].ColumnLevelIssues["c3"])
+
+	// Simulate manual rename of t1's check constraint to a custom name with numeric suffix
+	// that has no colliding object: must not be reported as NAME_COLLISION.
+	sp1 := conv.SpSchema["t1"]
+	sp1.CheckConstraints = append(sp1.CheckConstraints, ddl.CheckConstraint{Id: "k3", ExprId: "e3", Name: "ck_manual_1", Expr: "(id > 0)"})
+	conv.SpSchema["t1"] = sp1
+	src1 := conv.SrcSchema["t1"]
+	src1.CheckConstraints = append(src1.CheckConstraints, schema.CheckConstraint{Id: "k3", ExprId: "e3", Name: "ck_manual", Expr: "(id > 0)"})
+	conv.SrcSchema["t1"] = src1
+
+	rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.ORACLE, "testdb", conv, nil, true, true)
+	byTable := map[string]reports.TableReport{}
+	for _, tr := range rep.TableReports {
+		byTable[tr.SrcTableName] = tr
+	}
+
+	// Table t2 collided with t1 on table name, FK name, index name, and check constraint name.
+	var t2Issues []reports.Issue
+	for _, g := range byTable["ITEMS"].Issues {
+		if g.IssueType == "Warning" || g.IssueType == "Warnings" {
+			t2Issues = append(t2Issues, g.IssueList...)
+		}
+	}
+	assert.Equal(t, 4, len(t2Issues))
+	var descs []string
+	for _, iss := range t2Issues {
+		assert.Equal(t, "NAME_COLLISION", iss.Category)
+		descs = append(descs, iss.Description)
+	}
+	assert.Contains(t, descs[0], "Foreign Key 'fk_shared' is mapped to 'fk_shared_")
+	assert.Contains(t, descs[0], "due to a name collision with foreign key 'fk_shared'")
+	assert.Contains(t, descs[1], "Index 'IDX_SHARED' is mapped to 'IDX_SHARED_")
+	assert.Contains(t, descs[1], "due to a case-insensitive name collision with index 'idx_shared'")
+	assert.Contains(t, descs[2], "Check Constraint 'CK_SHARED' is mapped to 'CK_SHARED_")
+	assert.Contains(t, descs[2], "due to a case-insensitive name collision with check constraint 'ck_shared'")
+	assert.Contains(t, descs[3], "Table 'ITEMS' is mapped to 'ITEMS_")
+	assert.Contains(t, descs[3], "due to a case-insensitive name collision with table 'Items'")
+
+	// Table t1 only has ILLEGAL_NAME for a$b / a#b — not NAME_COLLISION for ck_manual_1.
+	for _, g := range byTable["Items"].Issues {
+		for _, iss := range g.IssueList {
+			assert.NotEqual(t, "NAME_COLLISION", iss.Category)
+		}
+	}
+}
+
+func TestNameCollision_ExactCaseColumnAndPromotedUniqueIndexEdgeCases(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SetSchemaMode()
+
+	// t1: illegal column "a$b" maps to "a_b", colliding with legal column "a_b" (exact-case collision).
+	// Also has no PK and two unique indexes: "uk$1" (promoted to PK, fixed name "uk_1") and "uk_keep" (kept).
+	t1 := schema.Table{
+		Name:   "t1",
+		Id:     "t1",
+		ColIds: []string{"c1", "c2", "c3"},
+		ColDefs: map[string]schema.Column{
+			"c1": {Name: "a$b", Id: "c1", NotNull: true, Type: schema.Type{Name: "VARCHAR2"}},
+			"c2": {Name: "a_b", Id: "c2", NotNull: true, Type: schema.Type{Name: "VARCHAR2"}},
+			"c3": {Name: "k", Id: "c3", NotNull: true, Type: schema.Type{Name: "VARCHAR2"}},
+		},
+		Indexes: []schema.Index{
+			{Id: "i1", Name: "uk$1", Unique: true, Keys: []schema.Key{{ColId: "c1", Order: 1}}},
+			{Id: "i2", Name: "uk_keep", Unique: true, Keys: []schema.Key{{ColId: "c3", Order: 1}}},
+		},
+	}
+	// t2: legal index "uk_1" collides with t1's promoted index "uk$1" -> "uk_1".
+	t2 := schema.Table{
+		Name:        "t2",
+		Id:          "t2",
+		ColIds:      []string{"d1", "d2"},
+		PrimaryKeys: []schema.Key{{ColId: "d1", Order: 1}},
+		ColDefs: map[string]schema.Column{
+			"d1": {Name: "id", Id: "d1", NotNull: true, Type: schema.Type{Name: "NUMBER"}},
+			"d2": {Name: "val", Id: "d2", Type: schema.Type{Name: "VARCHAR2"}},
+		},
+		Indexes: []schema.Index{
+			{Id: "i3", Name: "uk_1", Keys: []schema.Key{{ColId: "d2", Order: 1}}},
+		},
+	}
+	conv.SrcSchema[t1.Id] = t1
+	conv.SrcSchema[t2.Id] = t2
+
+	mockToddl := new(MockToDdl)
+	mockToddl.On("ToSpannerType", mock.Anything, "", schema.Type{Name: "NUMBER"}, true).Return(ddl.Type{Name: ddl.Int64}, []internal.SchemaIssue(nil))
+	mockToddl.On("ToSpannerType", mock.Anything, "", schema.Type{Name: "VARCHAR2"}, false).Return(ddl.Type{Name: ddl.String, Len: 10}, []internal.SchemaIssue(nil))
+
+	ss := SchemaToSpannerImpl{}
+	assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, t1, false))
+	assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, t2, false))
+	conv.AddPrimaryKeys()
+
+	// Manually rename t1's kept index "uk_keep" -> "uk_keep_1": must NOT self-collide via SrcSchema.
+	sp1 := conv.SpSchema["t1"]
+	assert.Equal(t, 1, len(sp1.Indexes))
+	sp1.Indexes[0].Name = "uk_keep_1"
+	conv.SpSchema["t1"] = sp1
+
+	rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.ORACLE, "testdb", conv, nil, true, true)
+	byTable := map[string]reports.TableReport{}
+	for _, tr := range rep.TableReports {
+		byTable[tr.SrcTableName] = tr
+	}
+
+	// t1's column "a_b" collided with exact-case "a_b", and "uk_keep_1" must NOT be flagged as NAME_COLLISION.
+	var t1Collisions []string
+	for _, g := range byTable["t1"].Issues {
+		for _, iss := range g.IssueList {
+			if iss.Category == "NAME_COLLISION" {
+				t1Collisions = append(t1Collisions, iss.Description)
+			}
+		}
+	}
+	if assert.Equal(t, 1, len(t1Collisions)) {
+		assert.Contains(t, t1Collisions[0], "due to a name collision with column 'a_b'")
+		assert.NotContains(t, t1Collisions[0], "case-insensitive name collision")
+	}
+
+	// t2's index "uk_1" collided with t1's promoted index whose fixed name was "uk_1".
+	var t2Collisions []string
+	for _, g := range byTable["t2"].Issues {
+		for _, iss := range g.IssueList {
+			if iss.Category == "NAME_COLLISION" {
+				t2Collisions = append(t2Collisions, iss.Description)
+			}
+		}
+	}
+	if assert.Equal(t, 1, len(t2Collisions)) {
+		assert.Contains(t, t2Collisions[0], "Index 'uk_1' is mapped to 'uk_1_")
+		assert.Contains(t, t2Collisions[0], "due to a name collision with index 'uk_1'")
+	}
 }
 
 func TestCheckConstraintRenameReportedInNameChangesAndTableIssues(t *testing.T) {
@@ -1399,13 +1588,160 @@ func TestUniquePKeyReportUsesColumnNameInsteadOfColId(t *testing.T) {
 
 	rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.ORACLE, "testdb", conv, nil, true, true)
 	if assert.Equal(t, 1, len(rep.TableReports)) && assert.Equal(t, 1, len(rep.TableReports[0].Issues)) {
+		assert.Equal(t, "Warning", rep.TableReports[0].Issues[0].IssueType)
 		assert.Equal(t, []reports.Issue{
 			{
-				Category:    "UNIQUE_INDEX_PRIMARY_KEY",
-				Description: "UNIQUE constraint on column(s) 'CODE, REGION' replaced with primary key since table 'ITEMS' didn't have one. Spanner requires a primary key for every table",
+				Category:    "UNIQUE_INDEX_PRIMARY_KEY_NULLABLE",
+				Description: "UNIQUE constraint on column(s) 'CODE, REGION' replaced with primary key since table 'ITEMS' didn't have one. Spanner requires a primary key for every table. Note: a Spanner primary key allows at most one NULL value per key column combination, whereas source UNIQUE constraints on nullable columns may allow multiple NULLs",
 			},
 		}, rep.TableReports[0].Issues[0].IssueList)
 	}
+}
+
+func TestUniquePKeyReport_NotNullIsNoteAndExcellent_NullableIsWarning(t *testing.T) {
+	tests := []struct {
+		name           string
+		cols           map[string]schema.Column
+		keyCols        []string
+		wantIssueType  string
+		wantRating     string
+		wantWarnings   int64
+		wantNullNotice bool
+	}{
+		{
+			name: "single UNIQUE NOT NULL column is lossless Note and EXCELLENT",
+			cols: map[string]schema.Column{
+				"c1": {Name: "CODE", Id: "c1", NotNull: true, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{10}}},
+				"c2": {Name: "NAME", Id: "c2", NotNull: false, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{10}}},
+			},
+			keyCols:        []string{"c1"},
+			wantIssueType:  "Note",
+			wantRating:     "EXCELLENT",
+			wantWarnings:   0,
+			wantNullNotice: false,
+		},
+		{
+			name: "composite UNIQUE NOT NULL columns are lossless Note and EXCELLENT",
+			cols: map[string]schema.Column{
+				"c1": {Name: "CODE", Id: "c1", NotNull: true, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{10}}},
+				"c2": {Name: "REGION", Id: "c2", NotNull: true, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{10}}},
+				"c3": {Name: "NAME", Id: "c3", NotNull: false, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{10}}},
+			},
+			keyCols:        []string{"c1", "c2"},
+			wantIssueType:  "Note",
+			wantRating:     "EXCELLENT",
+			wantWarnings:   0,
+			wantNullNotice: false,
+		},
+		{
+			name: "nullable UNIQUE column is Warning mentioning NULL difference",
+			cols: map[string]schema.Column{
+				"c1": {Name: "CODE", Id: "c1", NotNull: false, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{10}}},
+				"c2": {Name: "NAME", Id: "c2", NotNull: false, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{10}}},
+			},
+			keyCols:        []string{"c1"},
+			wantIssueType:  "Warning",
+			wantRating:     "POOR",
+			wantWarnings:   1,
+			wantNullNotice: true,
+		},
+		{
+			name: "composite UNIQUE with one nullable column is Warning mentioning NULL difference",
+			cols: map[string]schema.Column{
+				"c1": {Name: "CODE", Id: "c1", NotNull: true, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{10}}},
+				"c2": {Name: "REGION", Id: "c2", NotNull: false, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{10}}},
+			},
+			keyCols:        []string{"c1", "c2"},
+			wantIssueType:  "Warning",
+			wantRating:     "POOR",
+			wantWarnings:   1,
+			wantNullNotice: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conv := internal.MakeConv()
+			conv.SetSchemaMode()
+			colIds := make([]string, 0, len(tc.cols))
+			for id := range tc.cols {
+				colIds = append(colIds, id)
+			}
+			keys := make([]schema.Key, 0, len(tc.keyCols))
+			for i, colId := range tc.keyCols {
+				keys = append(keys, schema.Key{ColId: colId, Order: i + 1})
+			}
+			srcTable := schema.Table{
+				Name:    "ITEMS",
+				Id:      "t1",
+				ColIds:  colIds,
+				ColDefs: tc.cols,
+				Indexes: []schema.Index{{Id: "idx1", Name: "ITEMS_UK", Unique: true, Keys: keys}},
+			}
+			conv.SrcSchema["t1"] = srcTable
+
+			mockToddl := new(MockToDdl)
+			mockToddl.On("ToSpannerType", mock.Anything, "", mock.Anything, false).Return(ddl.Type{Name: ddl.String, Len: 10}, []internal.SchemaIssue(nil))
+
+			ss := SchemaToSpannerImpl{}
+			assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, srcTable, false))
+			conv.AddPrimaryKeys()
+
+			rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.ORACLE, "testdb", conv, nil, true, true)
+			assert.Equal(t, tc.wantRating, rep.Summary.Rating)
+			if assert.Equal(t, 1, len(rep.TableReports)) {
+				tr := rep.TableReports[0]
+				assert.Equal(t, tc.wantRating, tr.SchemaReport.Rating)
+				assert.Equal(t, tc.wantWarnings, tr.SchemaReport.Warnings)
+				if assert.Equal(t, 1, len(tr.Issues)) && assert.Equal(t, 1, len(tr.Issues[0].IssueList)) {
+					assert.Equal(t, tc.wantIssueType, tr.Issues[0].IssueType)
+					if tc.wantNullNotice {
+						assert.Equal(t, "UNIQUE_INDEX_PRIMARY_KEY_NULLABLE", tr.Issues[0].IssueList[0].Category)
+						assert.Contains(t, tr.Issues[0].IssueList[0].Description, "at most one NULL")
+					} else {
+						assert.Equal(t, "UNIQUE_INDEX_PRIMARY_KEY", tr.Issues[0].IssueList[0].Category)
+						assert.NotContains(t, tr.Issues[0].IssueList[0].Description, "at most one NULL")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestAddPrimaryKeys_PrefersNotNullUniqueIndexOverNullable(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SetSchemaMode()
+	srcTable := schema.Table{
+		Name:   "USERS",
+		Id:     "t1",
+		ColIds: []string{"c1", "c2"},
+		ColDefs: map[string]schema.Column{
+			"c1": {Name: "EMAIL", Id: "c1", NotNull: false, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{50}}},
+			"c2": {Name: "USERNAME", Id: "c2", NotNull: true, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{30}}},
+		},
+		Indexes: []schema.Index{
+			{Id: "i1", Name: "idx_email", Unique: true, Keys: []schema.Key{{ColId: "c1", Order: 1}}},
+			{Id: "i2", Name: "idx_username", Unique: true, Keys: []schema.Key{{ColId: "c2", Order: 1}}},
+		},
+	}
+	conv.SrcSchema["t1"] = srcTable
+
+	mockToddl := new(MockToDdl)
+	mockToddl.On("ToSpannerType", mock.Anything, "", mock.Anything, false).Return(ddl.Type{Name: ddl.String, Len: 50}, []internal.SchemaIssue(nil))
+
+	ss := SchemaToSpannerImpl{}
+	assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, srcTable, false))
+	conv.AddPrimaryKeys()
+
+	sp := conv.SpSchema["t1"]
+	assert.Equal(t, []ddl.IndexKey{{ColId: "c2", Order: 1}}, sp.PrimaryKeys)
+	if assert.Equal(t, 1, len(sp.Indexes)) {
+		assert.Equal(t, "idx_email", sp.Indexes[0].Name)
+	}
+	rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.ORACLE, "testdb", conv, nil, true, true)
+	assert.Equal(t, "EXCELLENT", rep.TableReports[0].SchemaReport.Rating)
+	assert.Equal(t, "Note", rep.TableReports[0].Issues[0].IssueType)
+	assert.Equal(t, "UNIQUE_INDEX_PRIMARY_KEY", rep.TableReports[0].Issues[0].IssueList[0].Category)
 }
 
 func TestSchemaToSpannerDDLHelper_ForeignKeyAndCheckConstraintStates(t *testing.T) {
