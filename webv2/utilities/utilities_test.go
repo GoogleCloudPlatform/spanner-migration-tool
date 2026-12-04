@@ -217,3 +217,12 @@ func TestRemoveFk_DoesNotMutateInputSlice(t *testing.T) {
 	// The caller's slice (which may still be ranged over) must be left unchanged.
 	assert.Equal(t, []ddl.Foreignkey{{Id: "fk1", Name: "FK_1"}, {Id: "fk2", Name: "FK_2"}, {Id: "fk3", Name: "FK_3"}}, spFks)
 }
+
+func TestRemoveSchemaIssues_RemovesUniqueIndexPrimaryKeyVariants(t *testing.T) {
+	assert.Equal(t, []internal.SchemaIssue{internal.Widened},
+		RemoveSchemaIssues([]internal.SchemaIssue{internal.Widened, internal.UniqueIndexPrimaryKey}))
+	assert.Equal(t, []internal.SchemaIssue{internal.Widened},
+		RemoveSchemaIssues([]internal.SchemaIssue{internal.Widened, internal.UniqueIndexPrimaryKeyNullable}))
+	assert.Equal(t, []internal.SchemaIssue{internal.Widened},
+		RemoveSchemaIssues([]internal.SchemaIssue{internal.Widened, internal.UniqueIndexPrimaryKeyNullable, internal.InterleavedNotInOrder}))
+}

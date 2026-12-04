@@ -181,9 +181,19 @@ since they have no effect anyway, the tool just drops them.
 
 Spanner requires primary keys for all tables. PostgreSQL recommends the use of
 primary keys for all tables, but does not enforce this. When converting a table
-without a primary key, Spanner migration tool will create a new primary key of type
-INT64. By default, the name of the new column is `synth_id`. If there is already
-a column with that name, then a variation is used to avoid collisions.
+without a primary key:
+
+* If the table has a `UNIQUE` index or constraint, Spanner migration tool
+  promotes its column(s) to the Spanner primary key and removes the redundant
+  unique index. When all promoted columns are `NOT NULL`, this is lossless and
+  logged as an informational note. When any promoted column is nullable, a
+  warning is logged because a Spanner primary key treats `NULL` values as equal
+  (allowing at most one `NULL` value per key combination), whereas source
+  `UNIQUE` constraints may allow multiple `NULL` rows.
+* Otherwise, Spanner migration tool creates a new primary key column of type
+  `STRING(50)` (populated with generated unique IDs). By default, the name of
+  the new column is `synth_id`. If there is already a column with that name,
+  then a variation is used to avoid collisions.
 
 ## NOT NULL Constraints
 
