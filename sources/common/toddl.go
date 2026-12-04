@@ -99,6 +99,8 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDL(conv *internal.Conv, toddl ToD
 		conv.AddShardIdColumn()
 	}
 
+	reconcileForeignKeysAndPGIndexes(conv, GetSortedTableIdsBySrcName(conv.SrcSchema))
+
 	if ss.DdlV != nil && conv.SpProjectId != "" && conv.SpInstanceId != "" {
 		// Process and verify Spanner DDL expressions
 		expressionDetails := ss.DdlV.GetSourceExpressionDetails(conv, tableIds)
@@ -412,6 +414,15 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDLHelper(conv *internal.Conv, tod
 
 		isPk := IsPrimaryKey(srcColId, srcTable)
 		ty, issues := toddl.ToSpannerType(conv, "", srcCol.Type, isPk)
+		// Spanner PostgreSQL does not support NUMERIC in unique indexes either;
+		// convert UNIQUE NUMERIC columns to VARCHAR just like primary keys so
+		// the unique constraint (and any FKs referencing it) can migrate.
+		if conv.SpDialect == constants.DIALECT_POSTGRESQL && ty.Name == ddl.Numeric && IsUniqueIndexKey(srcColId, srcTable) {
+			ty = ddl.Type{Name: ddl.String, Len: ddl.MaxLength, IsArray: false}
+			if findSchemaIssue(issues, internal.NumericPKNotSupported) == -1 {
+				issues = append(issues, internal.NumericPKNotSupported)
+			}
+		}
 
 		// TODO(hengfeng): add issues for all elements of srcCol.Ignored.
 		if srcCol.Ignored.ForeignKey {
@@ -748,8 +759,560 @@ func SrcTableToSpannerDDL(conv *internal.Conv, toddl ToDdl, srcTable schema.Tabl
 		}
 	}
 
+	reconcileForeignKeysAndPGIndexes(conv, collectDependentTableIds(conv, srcTable.Id))
 	internal.ResolveRefs(conv)
 	return nil
+}
+
+// collectDependentTableIds returns rootTableId plus any Spanner tables that
+// transitively reference it via foreign keys, in deterministic sorted order.
+// Scoping single-table restore reconciliation to this set avoids mutating
+// unrelated tables that the user may have manually edited in the web UI.
+func collectDependentTableIds(conv *internal.Conv, rootTableId string) []string {
+	included := map[string]bool{rootTableId: true}
+	changed := true
+	for changed {
+		changed = false
+		for tid, sp := range conv.SpSchema {
+			if included[tid] {
+				continue
+			}
+			for _, fk := range sp.ForeignKeys {
+				if included[fk.ReferTableId] {
+					included[tid] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	allSorted := GetSortedTableIdsBySrcName(conv.SrcSchema)
+	var out []string
+	for _, tid := range allSorted {
+		if included[tid] {
+			out = append(out, tid)
+		}
+	}
+	return out
+}
+
+// IsUniqueIndexKey reports whether colId is a key column of any UNIQUE index
+// on table.
+func IsUniqueIndexKey(colId string, table schema.Table) bool {
+	for _, idx := range table.Indexes {
+		if !idx.Unique {
+			continue
+		}
+		for _, k := range idx.Keys {
+			if k.ColId == colId {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// fkTypesEqual reports whether two Spanner column types are compatible for a
+// foreign key. Cloud Spanner validates base type and array-ness, not declared
+// max length (so e.g. STRING(10) -> STRING(50) and PG RAW(16) -> RAW(32) BYTEA
+// are valid).
+func fkTypesEqual(a, b ddl.Type) bool {
+	return a.Name == b.Name && a.IsArray == b.IsArray
+}
+
+// reconcileForeignKeysAndPGIndexes aligns child FK column types to match their
+// referenced parent columns (for numeric and PG-converted-numeric pairs),
+// restores PG indexes on columns aligned away from NUMERIC, records warnings
+// for any remaining PG NUMERIC indexes that must be skipped, and skips any
+// foreign keys whose column types are still incompatible with Spanner.
+func reconcileForeignKeysAndPGIndexes(conv *internal.Conv, tableIds []string) {
+	alignedFromNumeric := alignForeignKeyColumnTypes(conv, tableIds)
+	if conv.SpDialect == constants.DIALECT_POSTGRESQL {
+		reconcilePGNumericIndexes(conv, tableIds, alignedFromNumeric)
+	}
+	filterIncompatibleForeignKeys(conv, tableIds)
+}
+
+type tableColKey struct {
+	tableId string
+	colId   string
+}
+
+// alignForeignKeyColumnTypes propagates compatible numeric (and PG NUMERIC->VARCHAR)
+// types from parent FK columns to referencing child columns in a fixed-point loop
+// with cycle protection. It prefers monotonic widening / PG-VARCHAR alignment in
+// phase 0 before narrowing (NUMERIC/VARCHAR -> INT64) in phase 1, resetting
+// visitedTypes per phase and applying column-issue updates only to net changes
+// so multi-hop narrowing chains (e.g. INT64 -> NUMERIC -> INT64) and mixed-type
+// cycles both converge cleanly without spurious warnings. Returns the set of
+// (tableId, colId) keys whose final Spanner type changed away from ddl.Numeric.
+func alignForeignKeyColumnTypes(conv *internal.Conv, tableIds []string) map[tableColKey]bool {
+	origTypes := make(map[tableColKey]ddl.Type)
+	convertedFromNumeric := make(map[tableColKey]bool)
+
+	for _, tid := range tableIds {
+		sp, ok := conv.SpSchema[tid]
+		if !ok {
+			continue
+		}
+		for cid, col := range sp.ColDefs {
+			k := tableColKey{tid, cid}
+			origTypes[k] = col.T
+			if colConvertedFromNumeric(conv, tid, cid) {
+				convertedFromNumeric[k] = true
+			}
+		}
+	}
+
+	// Seed provenance for referenced parent tables outside tableIds as well
+	// (e.g. during scoped single-table restore).
+	isConvertedFromNumeric := func(tableId, colId string) bool {
+		k := tableColKey{tableId, colId}
+		if v, exists := convertedFromNumeric[k]; exists {
+			return v
+		}
+		return colConvertedFromNumeric(conv, tableId, colId)
+	}
+
+	maxIters := len(origTypes) + 1
+	// Phase 0: prefer widening (GoogleSQL INT64->NUMERIC, PG ->STRING(MAX)) so
+	// cycles converge monotonically without flip-flopping.
+	// Phase 1: allow remaining narrowing alignments (NUMERIC/VARCHAR -> INT64).
+	for _, wideningOnly := range []bool{true, false} {
+		visitedTypes := make(map[tableColKey]map[ddl.Type]bool)
+		recordType := func(k tableColKey, t ddl.Type) {
+			if visitedTypes[k] == nil {
+				visitedTypes[k] = make(map[ddl.Type]bool)
+			}
+			visitedTypes[k][t] = true
+		}
+		for _, tid := range tableIds {
+			sp, ok := conv.SpSchema[tid]
+			if !ok {
+				continue
+			}
+			for cid, col := range sp.ColDefs {
+				recordType(tableColKey{tid, cid}, col.T)
+			}
+		}
+
+		for iter := 0; iter < maxIters; iter++ {
+			changed := false
+			for _, tid := range tableIds {
+				sp, ok := conv.SpSchema[tid]
+				if !ok {
+					continue
+				}
+				for _, fk := range sp.ForeignKeys {
+					parentSp, ok := conv.SpSchema[fk.ReferTableId]
+					if !ok || len(fk.ColIds) != len(fk.ReferColumnIds) {
+						continue
+					}
+					// Verify every mismatched column in this FK can be safely aligned
+					// before mutating any column of a composite FK.
+					anyMismatch := false
+					allAlignable := true
+					for i, colId := range fk.ColIds {
+						refColId := fk.ReferColumnIds[i]
+						childCol, ok1 := sp.ColDefs[colId]
+						parentCol, ok2 := parentSp.ColDefs[refColId]
+						if !ok1 || !ok2 {
+							allAlignable = false
+							break
+						}
+						if fkTypesEqual(childCol.T, parentCol.T) {
+							continue
+						}
+						anyMismatch = true
+						k := tableColKey{tid, colId}
+						if visitedTypes[k][parentCol.T] || !canAlignFKColumn(conv, tid, colId, childCol, fk.ReferTableId, refColId, parentCol, wideningOnly, isConvertedFromNumeric) {
+							allAlignable = false
+							break
+						}
+					}
+					if !anyMismatch || !allAlignable {
+						continue
+					}
+					for i, colId := range fk.ColIds {
+						refColId := fk.ReferColumnIds[i]
+						childCol := sp.ColDefs[colId]
+						parentCol := parentSp.ColDefs[refColId]
+						if fkTypesEqual(childCol.T, parentCol.T) {
+							continue
+						}
+						childCol.T = parentCol.T
+						sp.ColDefs[colId] = childCol
+						k := tableColKey{tid, colId}
+						recordType(k, parentCol.T)
+						if conv.SpDialect == constants.DIALECT_POSTGRESQL {
+							convertedFromNumeric[k] = parentCol.T.Name == ddl.String && parentCol.T.Len == ddl.MaxLength &&
+								isConvertedFromNumeric(fk.ReferTableId, refColId)
+						}
+						changed = true
+					}
+					conv.SpSchema[tid] = sp
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+	}
+
+	alignedTables := make(map[string]bool)
+	alignedFromNumeric := make(map[tableColKey]bool)
+	for _, tid := range tableIds {
+		sp, ok := conv.SpSchema[tid]
+		if !ok {
+			continue
+		}
+		for _, cid := range sp.ColIds {
+			col, exists := sp.ColDefs[cid]
+			if !exists {
+				continue
+			}
+			k := tableColKey{tid, cid}
+			origT, hadOrig := origTypes[k]
+			if !hadOrig || col.T == origT {
+				continue
+			}
+			updateAlignedFKColumnIssues(conv, tid, cid, origT, col.T)
+			alignedTables[tid] = true
+			if origT.Name == ddl.Numeric && col.T.Name != ddl.Numeric {
+				alignedFromNumeric[k] = true
+			}
+		}
+	}
+
+	for tid := range alignedTables {
+		ComputeNonKeyColumnSize(conv, tid)
+	}
+	return alignedFromNumeric
+}
+
+// canAlignFKColumn reports whether childCol can be safely aligned to parentCol's
+// Spanner type for a foreign key.
+func canAlignFKColumn(conv *internal.Conv, childTableId, childColId string, childCol ddl.ColumnDef, parentTableId, parentColId string, parentCol ddl.ColumnDef, wideningOnly bool, isConvertedFromNumeric func(tableId, colId string) bool) bool {
+	if childCol.T.IsArray || parentCol.T.IsArray {
+		return false
+	}
+	if childCol.AutoGen.Name != "" || childCol.AutoGen.GenerationType != "" ||
+		childCol.GeneratedColumn.IsPresent || conv.SrcSchema[childTableId].ColDefs[childColId].GeneratedColumn.IsPresent {
+		return false
+	}
+	if conv.SpDialect == constants.DIALECT_POSTGRESQL {
+		if parentCol.T.Name == ddl.Numeric {
+			return false
+		}
+		if (childCol.T.Name == ddl.Numeric || childCol.T.Name == ddl.Int64) &&
+			parentCol.T.Name == ddl.String && parentCol.T.Len == ddl.MaxLength &&
+			isConvertedFromNumeric(parentTableId, parentColId) {
+			return true
+		}
+		if wideningOnly {
+			return false
+		}
+		if childCol.T.Name == ddl.Numeric && parentCol.T.Name == ddl.Int64 {
+			return true
+		}
+		// Child PK/UNIQUE NUMERIC column was already converted to STRING(MAX),
+		// while the referenced parent is INT64 (valid PK/UNIQUE type in PG).
+		if childCol.T.Name == ddl.String && childCol.T.Len == ddl.MaxLength &&
+			isConvertedFromNumeric(childTableId, childColId) &&
+			parentCol.T.Name == ddl.Int64 {
+			return true
+		}
+		return false
+	}
+	if childCol.T.Name == ddl.Int64 && parentCol.T.Name == ddl.Numeric {
+		return true
+	}
+	if wideningOnly {
+		return false
+	}
+	return childCol.T.Name == ddl.Numeric && parentCol.T.Name == ddl.Int64
+}
+
+func colConvertedFromNumeric(conv *internal.Conv, tableId, colId string) bool {
+	issues := conv.SchemaIssues[tableId].ColumnLevelIssues[colId]
+	return findSchemaIssue(issues, internal.NumericPKNotSupported) != -1 ||
+		findSchemaIssue(issues, internal.ForeignKeyColumnTypeAligned) != -1
+}
+
+func updateAlignedFKColumnIssues(conv *internal.Conv, tableId, colId string, oldType, newType ddl.Type) {
+	if conv.SchemaIssues == nil {
+		conv.SchemaIssues = make(map[string]internal.TableIssues)
+	}
+	ti := conv.SchemaIssues[tableId]
+	if ti.ColumnLevelIssues == nil {
+		ti.ColumnLevelIssues = make(map[string][]internal.SchemaIssue)
+	}
+	colIssues := ti.ColumnLevelIssues[colId]
+	if (oldType.Name == ddl.Numeric && newType.Name != ddl.Numeric) ||
+		(oldType.Name == ddl.String && newType.Name == ddl.Int64) {
+		var filtered []internal.SchemaIssue
+		for _, iss := range colIssues {
+			if oldType.Name == ddl.Numeric && (iss == internal.Numeric || iss == internal.PrecisionLoss) {
+				continue
+			}
+			if oldType.Name == ddl.String && newType.Name == ddl.Int64 && iss == internal.NumericPKNotSupported {
+				continue
+			}
+			filtered = append(filtered, iss)
+		}
+		colIssues = filtered
+	}
+	if findSchemaIssue(colIssues, internal.ForeignKeyColumnTypeAligned) == -1 {
+		colIssues = append(colIssues, internal.ForeignKeyColumnTypeAligned)
+	}
+	ti.ColumnLevelIssues[colId] = colIssues
+	conv.SchemaIssues[tableId] = ti
+}
+
+// reconcilePGNumericIndexes restores PG indexes whose key column was aligned
+// away from NUMERIC during FK reconciliation, records a table-level warning
+// for any remaining source indexes skipped due to NUMERIC key columns, and
+// clears NumericIndexNotSupported when none remain skipped.
+func reconcilePGNumericIndexes(conv *internal.Conv, tableIds []string, alignedFromNumeric map[tableColKey]bool) {
+	for _, tid := range tableIds {
+		sp, ok := conv.SpSchema[tid]
+		if !ok {
+			continue
+		}
+		srcTable := conv.SrcSchema[tid]
+		spIdxIds := make(map[string]bool, len(sp.Indexes))
+		for _, idx := range sp.Indexes {
+			spIdxIds[idx.Id] = true
+		}
+		disabledIdx := make(map[string]bool, len(srcTable.DisabledIndexes))
+		for _, name := range srcTable.DisabledIndexes {
+			disabledIdx[name] = true
+		}
+		hasSkippedNumericIdx := false
+		for _, srcIdx := range srcTable.Indexes {
+			if spIdxIds[srcIdx.Id] || disabledIdx[srcIdx.Name] || isPromotedUniqueIndex(conv, tid, srcIdx) {
+				continue
+			}
+			hasNumericKey := false
+			hasAlignedKey := false
+			allKeysPresent := len(srcIdx.Keys) > 0
+			for _, k := range srcIdx.Keys {
+				col, exists := sp.ColDefs[k.ColId]
+				if !exists {
+					allKeysPresent = false
+					continue
+				}
+				if col.T.Name == ddl.Numeric {
+					hasNumericKey = true
+				}
+				if alignedFromNumeric[tableColKey{tid, k.ColId}] {
+					hasAlignedKey = true
+				}
+			}
+			if !hasNumericKey {
+				if hasAlignedKey && allKeysPresent {
+					spIndex := CvtIndexHelper(conv, tid, srcIdx, sp.ColIds, sp.ColDefs)
+					if !reflect.DeepEqual(spIndex, ddl.CreateIndex{}) {
+						sp.Indexes = append(sp.Indexes, spIndex)
+						spIdxIds[srcIdx.Id] = true
+						conv.SpSchema[tid] = sp
+					}
+				}
+				continue
+			}
+			hasSkippedNumericIdx = true
+		}
+		if hasSkippedNumericIdx {
+			appendTableLevelIssueIfAbsent(conv, tid, internal.NumericIndexNotSupported)
+		} else {
+			removeAllTableLevelIssue(conv, tid, internal.NumericIndexNotSupported)
+		}
+	}
+}
+
+func isPromotedUniqueIndex(conv *internal.Conv, tableId string, srcIdx schema.Index) bool {
+	if !srcIdx.Unique {
+		return false
+	}
+	pkCols := conv.UniquePKey[tableId]
+	if len(pkCols) == 0 || len(srcIdx.Keys) != len(pkCols) {
+		return false
+	}
+	for i, k := range srcIdx.Keys {
+		if k.ColId != pkCols[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// filterIncompatibleForeignKeys removes foreign keys whose Spanner column types
+// still mismatch (or use NUMERIC in PostgreSQL dialect) after alignment, cleans
+// up any per-FK table-level issues recorded for dropped FKs, and maintains
+// ForeignKeyTypeMismatch on TableLevelIssues.
+func filterIncompatibleForeignKeys(conv *internal.Conv, tableIds []string) {
+	isPg := conv.SpDialect == constants.DIALECT_POSTGRESQL
+	for _, tid := range tableIds {
+		sp, ok := conv.SpSchema[tid]
+		if !ok {
+			continue
+		}
+		var kept []ddl.Foreignkey
+		var dropped []ddl.Foreignkey
+		for _, fk := range sp.ForeignKeys {
+			parentSp, ok := conv.SpSchema[fk.ReferTableId]
+			if !ok || len(fk.ColIds) != len(fk.ReferColumnIds) {
+				kept = append(kept, fk)
+				continue
+			}
+			incompatible := false
+			for i, colId := range fk.ColIds {
+				refColId := fk.ReferColumnIds[i]
+				childCol, ok1 := sp.ColDefs[colId]
+				parentCol, ok2 := parentSp.ColDefs[refColId]
+				if !ok1 || !ok2 {
+					continue
+				}
+				if !fkTypesEqual(childCol.T, parentCol.T) || (isPg && (childCol.T.Name == ddl.Numeric || parentCol.T.Name == ddl.Numeric)) {
+					incompatible = true
+					break
+				}
+			}
+			if incompatible {
+				dropped = append(dropped, fk)
+				if fk.Name != "" {
+					delete(conv.UsedNames, strings.ToLower(fk.Name))
+				}
+				continue
+			}
+			kept = append(kept, fk)
+		}
+		if len(dropped) > 0 {
+			sp.ForeignKeys = kept
+			conv.SpSchema[tid] = sp
+			removeDroppedFKTableIssues(conv, tid, dropped, kept)
+			appendTableLevelIssueIfAbsent(conv, tid, internal.ForeignKeyTypeMismatch)
+		} else if !hasSkippedIncompatibleSourceFK(conv, tid) {
+			removeAllTableLevelIssue(conv, tid, internal.ForeignKeyTypeMismatch)
+		}
+	}
+}
+
+func hasSkippedIncompatibleSourceFK(conv *internal.Conv, tableId string) bool {
+	sp := conv.SpSchema[tableId]
+	src := conv.SrcSchema[tableId]
+	spFkIds := make(map[string]bool, len(sp.ForeignKeys))
+	for _, fk := range sp.ForeignKeys {
+		spFkIds[fk.Id] = true
+	}
+	disabled := make(map[string]bool, len(src.DisabledForeignKeys))
+	for _, name := range src.DisabledForeignKeys {
+		disabled[name] = true
+	}
+	isPg := conv.SpDialect == constants.DIALECT_POSTGRESQL
+	for _, srcFk := range src.ForeignKeys {
+		if spFkIds[srcFk.Id] || disabled[srcFk.Name] {
+			continue
+		}
+		parentSp, ok := conv.SpSchema[srcFk.ReferTableId]
+		if !ok || len(srcFk.ColIds) != len(srcFk.ReferColumnIds) {
+			continue
+		}
+		for i, colId := range srcFk.ColIds {
+			refColId := srcFk.ReferColumnIds[i]
+			childCol, ok1 := sp.ColDefs[colId]
+			parentCol, ok2 := parentSp.ColDefs[refColId]
+			if !ok1 || !ok2 {
+				continue
+			}
+			if !fkTypesEqual(childCol.T, parentCol.T) || (isPg && (childCol.T.Name == ddl.Numeric || parentCol.T.Name == ddl.Numeric)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func removeDroppedFKTableIssues(conv *internal.Conv, tableId string, dropped, kept []ddl.Foreignkey) {
+	if conv.SchemaIssues == nil {
+		return
+	}
+	ti, ok := conv.SchemaIssues[tableId]
+	if !ok {
+		return
+	}
+	srcFks := conv.SrcSchema[tableId].ForeignKeys
+	tableIssues := ti.TableLevelIssues
+	for _, fk := range dropped {
+		srcFk, err := internal.GetSrcFkFromId(srcFks, fk.Id)
+		if err != nil {
+			continue
+		}
+		if srcFk.OnDelete != "" && !strings.EqualFold(srcFk.OnDelete, fk.OnDelete) {
+			tableIssues = removeTableIssueOnce(tableIssues, internal.ForeignKeyOnDelete)
+		}
+		if srcFk.OnUpdate != "" && !strings.EqualFold(srcFk.OnUpdate, fk.OnUpdate) {
+			tableIssues = removeTableIssueOnce(tableIssues, internal.ForeignKeyOnUpdate)
+		}
+		if srcFk.IsDeferrable {
+			tableIssues = removeTableIssueOnce(tableIssues, internal.ForeignKeyDeferrableNotSupported)
+		}
+	}
+	hasKeptEmptyAction := false
+	for _, fk := range kept {
+		srcFk, err := internal.GetSrcFkFromId(srcFks, fk.Id)
+		if err == nil && (srcFk.OnDelete == "" || srcFk.OnUpdate == "") {
+			hasKeptEmptyAction = true
+			break
+		}
+	}
+	if !hasKeptEmptyAction {
+		tableIssues = removeSchemaIssue(tableIssues, internal.ForeignKeyActionNotSupported)
+	}
+	ti.TableLevelIssues = tableIssues
+	conv.SchemaIssues[tableId] = ti
+}
+
+func removeTableIssueOnce(issues []internal.SchemaIssue, target internal.SchemaIssue) []internal.SchemaIssue {
+	for i, iss := range issues {
+		if iss == target {
+			out := append(issues[:i], issues[i+1:]...)
+			if len(out) == 0 {
+				return nil
+			}
+			return out
+		}
+	}
+	return issues
+}
+
+func removeAllTableLevelIssue(conv *internal.Conv, tableId string, target internal.SchemaIssue) {
+	if conv.SchemaIssues == nil {
+		return
+	}
+	ti, ok := conv.SchemaIssues[tableId]
+	if !ok || !IsSchemaIssuePresent(ti.TableLevelIssues, target) {
+		return
+	}
+	var filtered []internal.SchemaIssue
+	for _, iss := range ti.TableLevelIssues {
+		if iss != target {
+			filtered = append(filtered, iss)
+		}
+	}
+	ti.TableLevelIssues = filtered
+	conv.SchemaIssues[tableId] = ti
+}
+
+func appendTableLevelIssueIfAbsent(conv *internal.Conv, tableId string, issue internal.SchemaIssue) {
+	if conv.SchemaIssues == nil {
+		conv.SchemaIssues = make(map[string]internal.TableIssues)
+	}
+	ti := conv.SchemaIssues[tableId]
+	if !IsSchemaIssuePresent(ti.TableLevelIssues, issue) {
+		ti.TableLevelIssues = append(ti.TableLevelIssues, issue)
+		conv.SchemaIssues[tableId] = ti
+	}
 }
 
 func cvtForeignKeysForAReferenceTable(conv *internal.Conv, tableId string, referTableId string, srcKeys []schema.ForeignKey, spKeys []ddl.Foreignkey) []ddl.Foreignkey {

@@ -52,34 +52,34 @@ func TestGetType(t *testing.T) {
 			wantIssues: []internal.SchemaIssue{internal.Widened},
 		},
 		{
-			name:    "PostgreSQL array type with PG dialect",
-			driver:  constants.POSTGRES,
-			source:  constants.POSTGRES,
-			dialect: constants.DIALECT_POSTGRESQL,
-			srcCol:  schema.Column{Name: "col1", Type: schema.Type{Name: "text", ArrayBounds: []int64{-1}}},
-			newType: "",
-			wantType: ddl.Type{Name: ddl.String, Len: ddl.MaxLength, IsArray: true},
-			wantErr:  false,
+			name:       "PostgreSQL array type with PG dialect",
+			driver:     constants.POSTGRES,
+			source:     constants.POSTGRES,
+			dialect:    constants.DIALECT_POSTGRESQL,
+			srcCol:     schema.Column{Name: "col1", Type: schema.Type{Name: "text", ArrayBounds: []int64{-1}}},
+			newType:    "",
+			wantType:   ddl.Type{Name: ddl.String, Len: ddl.MaxLength, IsArray: true},
+			wantErr:    false,
 			wantIssues: []internal.SchemaIssue{internal.ArrayTypeNotSupported},
 		},
 		{
-			name:    "PostgreSQL multi-dimensional array",
-			driver:  constants.POSTGRES,
-			source:  constants.POSTGRES,
-			dialect: constants.DIALECT_GOOGLESQL,
-			srcCol:  schema.Column{Name: "col1", Type: schema.Type{Name: "text", ArrayBounds: []int64{-1, -1}}},
-			newType: "",
-			wantType: ddl.Type{Name: ddl.String, Len: ddl.MaxLength, IsArray: false},
-			wantErr:  false,
+			name:       "PostgreSQL multi-dimensional array",
+			driver:     constants.POSTGRES,
+			source:     constants.POSTGRES,
+			dialect:    constants.DIALECT_GOOGLESQL,
+			srcCol:     schema.Column{Name: "col1", Type: schema.Type{Name: "text", ArrayBounds: []int64{-1, -1}}},
+			newType:    "",
+			wantType:   ddl.Type{Name: ddl.String, Len: ddl.MaxLength, IsArray: false},
+			wantErr:    false,
 			wantIssues: []internal.SchemaIssue{internal.MultiDimensionalArray, internal.MultiDimensionalArray},
 		},
 		{
-			name:    "Cassandra array type",
-			driver:  constants.CASSANDRA,
-			source:  constants.CASSANDRA,
-			dialect: constants.DIALECT_GOOGLESQL,
-			srcCol:  schema.Column{Name: "col1", Type: schema.Type{Name: "list<text>"}},
-			newType: "",
+			name:     "Cassandra array type",
+			driver:   constants.CASSANDRA,
+			source:   constants.CASSANDRA,
+			dialect:  constants.DIALECT_GOOGLESQL,
+			srcCol:   schema.Column{Name: "col1", Type: schema.Type{Name: "list<text>"}},
+			newType:  "",
 			wantType: ddl.Type{Name: ddl.String, Len: ddl.MaxLength, IsArray: true},
 			wantErr:  false,
 		},
@@ -95,14 +95,14 @@ func TestGetType(t *testing.T) {
 			wantIssues: []internal.SchemaIssue{internal.Widened},
 		},
 		{
-			name:    "Oracle simple type",
-			driver:  constants.ORACLE,
-			source:  constants.ORACLE,
-			dialect: constants.DIALECT_GOOGLESQL,
-			srcCol:  schema.Column{Name: "col1", Type: schema.Type{Name: "NUMBER"}},
-			newType: "",
+			name:     "Oracle simple type",
+			driver:   constants.ORACLE,
+			source:   constants.ORACLE,
+			dialect:  constants.DIALECT_GOOGLESQL,
+			srcCol:   schema.Column{Name: "col1", Type: schema.Type{Name: "NUMBER"}},
+			newType:  "",
 			wantType: ddl.Type{Name: ddl.Numeric},
-			wantErr: false,
+			wantErr:  false,
 			// Unconstrained NUMBER can exceed GoogleSQL NUMERIC's (38,9).
 			wantIssues: []internal.SchemaIssue{internal.Numeric},
 		},
@@ -171,4 +171,30 @@ func TestGetType(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetType_PGDialectUniqueNumericConvertsToVarchar(t *testing.T) {
+	sessionState := session.GetSessionState()
+	sessionState.Driver = constants.ORACLE
+	conv := &internal.Conv{
+		SpDialect: constants.DIALECT_POSTGRESQL,
+		Source:    constants.ORACLE,
+		SpSchema:  map[string]ddl.CreateTable{"t1": {Id: "t1", Name: "ITEMS"}},
+		SrcSchema: map[string]schema.Table{
+			"t1": {
+				Id:      "t1",
+				Name:    "ITEMS",
+				ColIds:  []string{"c1"},
+				ColDefs: map[string]schema.Column{"c1": {Id: "c1", Name: "CODE", Type: schema.Type{Name: "NUMBER"}}},
+				Indexes: []schema.Index{{Id: "i1", Name: "ITEMS_CODE_UK", Unique: true, Keys: []schema.Key{{ColId: "c1", Order: 1}}}},
+			},
+		},
+		SchemaIssues: map[string]internal.TableIssues{
+			"t1": {ColumnLevelIssues: map[string][]internal.SchemaIssue{}},
+		},
+	}
+	_, gotType, err := GetType(conv, "", "t1", "c1")
+	assert.NoError(t, err)
+	assert.Equal(t, ddl.Type{Name: ddl.String, Len: ddl.MaxLength}, gotType)
+	assert.Contains(t, conv.SchemaIssues["t1"].ColumnLevelIssues["c1"], internal.NumericPKNotSupported)
 }
