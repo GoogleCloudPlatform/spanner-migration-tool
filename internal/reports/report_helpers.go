@@ -392,6 +392,10 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 						Description: fmt.Sprintf("%s, Foreign Key '%s' is mapped to '%s' for table '%s'", IssueDB[internal.IllegalName].Brief, srcFk.Name, spFk.Name, conv.SpSchema[tableId].Name),
 					}
 					l = append(l, toAppend)
+				} else if !isChanged && srcFk.Name != spFk.Name {
+					if clashKind, clashName, ok := findGlobalNameCollision(conv, srcFk.Name, spFk.Name); ok {
+						l = append(l, nameCollisionIssue("Foreign Key", srcFk.Name, spFk.Name, conv.SpSchema[tableId].Name, clashKind, clashName))
+					}
 				}
 			}
 			for _, fkName := range conv.SrcSchema[tableId].DisabledForeignKeys {
@@ -430,6 +434,10 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 						Description: fmt.Sprintf("%s, Index '%s' is mapped to '%s' for table '%s'", IssueDB[internal.IllegalName].Brief, srcIdx.Name, spIdx.Name, conv.SpSchema[tableId].Name),
 					}
 					l = append(l, toAppend)
+				} else if !isChanged && srcIdx.Name != spIdx.Name {
+					if clashKind, clashName, ok := findGlobalNameCollision(conv, srcIdx.Name, spIdx.Name); ok {
+						l = append(l, nameCollisionIssue("Index", srcIdx.Name, spIdx.Name, conv.SpSchema[tableId].Name, clashKind, clashName))
+					}
 				}
 			}
 			for _, spCc := range conv.SpSchema[tableId].CheckConstraints {
@@ -444,6 +452,10 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 						Description: fmt.Sprintf("%s, Check Constraint '%s' is mapped to '%s' for table '%s'", IssueDB[internal.IllegalName].Brief, srcCc.Name, spCc.Name, conv.SpSchema[tableId].Name),
 					}
 					l = append(l, toAppend)
+				} else if !isChanged && srcCc.Name != spCc.Name {
+					if clashKind, clashName, ok := findGlobalNameCollision(conv, srcCc.Name, spCc.Name); ok {
+						l = append(l, nameCollisionIssue("Check Constraint", srcCc.Name, spCc.Name, conv.SpSchema[tableId].Name, clashKind, clashName))
+					}
 				}
 			}
 
@@ -454,6 +466,10 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 					Description: fmt.Sprintf("%s, Table '%s' is mapped to '%s'", IssueDB[internal.IllegalName].Brief, srcSchema.Name, spSchema.Name),
 				}
 				l = append(l, toAppend)
+			} else if !isChanged && (spSchema.Name != srcSchema.Name) {
+				if clashKind, clashName, ok := findGlobalNameCollision(conv, srcSchema.Name, spSchema.Name); ok {
+					l = append(l, nameCollisionIssue("Table", srcSchema.Name, spSchema.Name, "", clashKind, clashName))
+				}
 			}
 		}
 
@@ -703,6 +719,20 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 						Description: fmt.Sprintf("%s, Column '%s' is mapped to '%s' for table '%s'", IssueDB[i].Brief, srcColName, spColName, conv.SpSchema[tableId].Name),
 					}
 					l = append(l, toAppend)
+				case internal.NameCollision:
+					desc := fmt.Sprintf("%s, Column '%s' is mapped to '%s' for table '%s'", IssueDB[i].Brief, srcColName, spColName, conv.SpSchema[tableId].Name)
+					if clash := findCollidingColName(spSchema.ColDefs, colId, srcColName); clash != "" {
+						reason := "name collision"
+						if clash != srcColName {
+							reason = "case-insensitive name collision"
+						}
+						desc = fmt.Sprintf("Column '%s' is mapped to '%s' for table '%s' due to a %s with column '%s'. %s", srcColName, spColName, conv.SpSchema[tableId].Name, reason, clash, IssueDB[i].Brief)
+					}
+					toAppend := Issue{
+						Category:    IssueDB[i].Category,
+						Description: desc,
+					}
+					l = append(l, toAppend)
 				case internal.ArrayTypeNotSupported:
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
@@ -719,6 +749,12 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
 						Description: fmt.Sprintf("UNIQUE constraint on column(s) '%s' replaced with primary key since table '%s' didn't have one. Spanner requires a primary key for every table", strings.Join(uniquePK, ", "), conv.SpSchema[tableId].Name),
+					}
+					l = append(l, toAppend)
+				case internal.UniqueIndexPrimaryKeyNullable:
+					toAppend := Issue{
+						Category:    IssueDB[i].Category,
+						Description: fmt.Sprintf("UNIQUE constraint on column(s) '%s' replaced with primary key since table '%s' didn't have one. Spanner requires a primary key for every table. Note: a Spanner primary key allows at most one NULL value per key column combination, whereas source UNIQUE constraints on nullable columns may allow multiple NULLs", strings.Join(uniquePK, ", "), conv.SpSchema[tableId].Name),
 					}
 					l = append(l, toAppend)
 
@@ -897,8 +933,10 @@ var IssueDB = map[internal.SchemaIssue]struct {
 		CategoryDescription: "Shard id column is not a part of primary key. Please add it to primary key"},
 	internal.MissingPrimaryKey: {Category: "MISSING_PRIMARY_KEY",
 		CategoryDescription: "Primary Key is missing, synthetic column created as a primary key"},
-	internal.UniqueIndexPrimaryKey: {batch: true, Category: "UNIQUE_INDEX_PRIMARY_KEY",
-		CategoryDescription: "Primary Key is missing, unique column(s) used as primary key"},
+	internal.UniqueIndexPrimaryKey: {Severity: note, batch: true, Category: "UNIQUE_INDEX_PRIMARY_KEY",
+		CategoryDescription: "Primary Key is missing, unique NOT NULL column(s) used as primary key"},
+	internal.UniqueIndexPrimaryKeyNullable: {Severity: warning, batch: true, Category: "UNIQUE_INDEX_PRIMARY_KEY_NULLABLE",
+		CategoryDescription: "Primary Key is missing, nullable unique column(s) used as primary key (Spanner primary key allows at most one NULL)"},
 	internal.ArrayTypeNotSupported:        {Brief: "Array datatype migration is not fully supported. Please validate data after data migration", Severity: warning, Category: "ARRAY_TYPE_NOT_SUPPORTED"},
 	internal.SequenceCreated:              {Brief: "Auto Increment has been converted to Sequence, set Skipped Range or Start with Counter to avoid duplicate value errors", Severity: warning, Category: "SEQUENCE_CREATED"},
 	internal.ForeignKeyOnDelete:           {Brief: "Spanner supports only ON DELETE CASCADE/NO ACTION", Severity: warning, Category: "FOREIGN_KEY_ACTIONS"},
@@ -922,6 +960,7 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.DisabledObjectSkipped: {Brief: "is disabled or unusable in the source database and has been skipped", Severity: warning, Category: "DISABLED_OBJECT_SKIPPED",
 		CategoryDescription: "Disabled or unusable source database objects were skipped"},
 	internal.PGBytesLengthNotSupported: {Brief: "Spanner PostgreSQL bytea has no length, so the source length limit is not enforced", Severity: warning, Category: "PG_BYTES_LENGTH_NOT_SUPPORTED"},
+	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 }
 
 type Severity int
@@ -1163,4 +1202,124 @@ func GenerateSummary(conv *internal.Conv, r []tableReport, badWrites map[string]
 		text += fmt.Sprintf("Warning: %s.\n", notice.Description)
 	}
 	return rating, text
+}
+
+// findCollidingColName returns the name of another column in colDefs that
+// matches srcColName case-insensitively, in deterministic column-id order.
+func findCollidingColName(colDefs map[string]ddl.ColumnDef, selfColId, srcColName string) string {
+	ids := make([]string, 0, len(colDefs))
+	for id := range colDefs {
+		if id != selfColId {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if strings.EqualFold(colDefs[id].Name, srcColName) {
+			return colDefs[id].Name
+		}
+	}
+	return ""
+}
+
+// isCollisionSuffix reports whether spName equals srcName + "_" + <digits>,
+// which is the suffix GetSpannerValidName adds to resolve a name collision.
+func isCollisionSuffix(srcName, spName string) bool {
+	if srcName == "" || len(spName) <= len(srcName)+1 || !strings.HasPrefix(spName, srcName+"_") {
+		return false
+	}
+	for i := len(srcName) + 1; i < len(spName); i++ {
+		if spName[i] < '0' || spName[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// findGlobalNameCollision reports whether spName is an automatic collision
+// rename of legal name srcName against another Spanner object (table, foreign
+// key, index, or check constraint) in conv. Checking both the collision suffix
+// and an existing object with a case-insensitively matching name avoids
+// misreporting manual user renames made in the web UI.
+func findGlobalNameCollision(conv *internal.Conv, srcName, spName string) (string, string, bool) {
+	if !isCollisionSuffix(srcName, spName) {
+		return "", "", false
+	}
+	tableIds := make([]string, 0, len(conv.SpSchema))
+	for id := range conv.SpSchema {
+		tableIds = append(tableIds, id)
+	}
+	sort.Strings(tableIds)
+	for _, tid := range tableIds {
+		t := conv.SpSchema[tid]
+		if strings.EqualFold(t.Name, srcName) {
+			return "table", t.Name, true
+		}
+		for _, fk := range t.ForeignKeys {
+			if strings.EqualFold(fk.Name, srcName) {
+				return "foreign key", fk.Name, true
+			}
+		}
+		for _, idx := range t.Indexes {
+			if strings.EqualFold(idx.Name, srcName) {
+				return "index", idx.Name, true
+			}
+		}
+		for _, cc := range t.CheckConstraints {
+			if strings.EqualFold(cc.Name, srcName) {
+				return "check constraint", cc.Name, true
+			}
+		}
+		// A unique index promoted to primary key is removed from SpSchema.Indexes
+		// by AddPrimaryKeys(), but its fixed name still occupied conv.UsedNames
+		// during conversion. Check only the promoted index itself so remaining
+		// unique indexes on the same table do not match themselves.
+		if pkColIds := conv.UniquePKey[tid]; len(pkColIds) > 0 {
+			spIdxIds := make(map[string]bool, len(t.Indexes))
+			for _, idx := range t.Indexes {
+				spIdxIds[idx.Id] = true
+			}
+			for _, srcIdx := range conv.SrcSchema[tid].Indexes {
+				if !srcIdx.Unique || spIdxIds[srcIdx.Id] || !sameKeyColIds(srcIdx.Keys, pkColIds) {
+					continue
+				}
+				fixedName, _ := internal.FixName(srcIdx.Name)
+				if strings.EqualFold(fixedName, srcName) {
+					return "index", fixedName, true
+				}
+			}
+		}
+	}
+	return "", "", false
+}
+
+func sameKeyColIds(keys []schema.Key, colIds []string) bool {
+	if len(keys) != len(colIds) {
+		return false
+	}
+	for i := range keys {
+		if keys[i].ColId != colIds[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func nameCollisionIssue(objectLabel, srcName, spName, tableName, clashKind, clashName string) Issue {
+	reason := "name collision"
+	if clashName != srcName {
+		reason = "case-insensitive name collision"
+	}
+	var desc string
+	if tableName == "" {
+		desc = fmt.Sprintf("%s '%s' is mapped to '%s' due to a %s with %s '%s'. %s",
+			objectLabel, srcName, spName, reason, clashKind, clashName, IssueDB[internal.NameCollision].Brief)
+	} else {
+		desc = fmt.Sprintf("%s '%s' is mapped to '%s' for table '%s' due to a %s with %s '%s'. %s",
+			objectLabel, srcName, spName, tableName, reason, clashKind, clashName, IssueDB[internal.NameCollision].Brief)
+	}
+	return Issue{
+		Category:    IssueDB[internal.NameCollision].Category,
+		Description: desc,
+	}
 }
