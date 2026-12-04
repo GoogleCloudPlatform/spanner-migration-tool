@@ -64,6 +64,25 @@ type Conv struct {
 	DefaultIdentityOptions ddl.IdentityOptions     // Default values to use for IDENTITY columns
 	NonPublicTables        []string                `json:",omitempty"` // Non-public schema tables skipped during migration.
 	NonPublicRefs          map[string][]string     `json:",omitempty"` // Source table name -> non-public schema tables it referenced.
+	DroppedDependents      map[string][]DroppedDependent `json:",omitempty"` // Table id -> indexes and foreign keys dropped because a column they used was deleted.
+}
+
+// DroppedDependentKind is the kind of object recorded in DroppedDependent.
+type DroppedDependentKind string
+
+const (
+	DroppedIndex      DroppedDependentKind = "Index"
+	DroppedForeignKey DroppedDependentKind = "Foreign key"
+)
+
+// DroppedDependent is an index or foreign key that was dropped because a
+// column it used was deleted. For a foreign key dropped because a column it
+// references was deleted, ReferTableName is the referenced table.
+type DroppedDependent struct {
+	Kind           DroppedDependentKind
+	Name           string
+	ColumnName     string
+	ReferTableName string `json:",omitempty"`
 }
 
 type InvalidCheckExp struct {
@@ -172,6 +191,9 @@ const (
 	ForeignKeyDeferrableNotSupported
 	DisabledObjectSkipped
 	PGBytesLengthNotSupported
+	NameCollision
+	UniqueIndexPrimaryKeyNullable
+	DependentObjectDropped
 )
 
 const (
@@ -479,17 +501,44 @@ func (conv *Conv) AddPrimaryKeys() {
 			// Populating column with unique constraint as primary key in case
 			// table doesn't have primary key and removing the unique index.
 			if len(ct.Indexes) != 0 {
+				// Prefer a unique index whose columns are all NOT NULL (lossless
+				// promotion); otherwise fall back to the first unique index.
+				chosenIdx := -1
+				chosenNullable := false
 				for i, index := range ct.Indexes {
-					if index.Unique {
-						for _, indexKey := range index.Keys {
-							ct.PrimaryKeys = append(ct.PrimaryKeys, ddl.IndexKey{ColId: indexKey.ColId, Desc: indexKey.Desc, Order: indexKey.Order})
-							conv.UniquePKey[t] = append(conv.UniquePKey[t], indexKey.ColId)
-							addMissingPrimaryKeyWarning(ct.Id, indexKey.ColId, conv, UniqueIndexPrimaryKey)
+					if !index.Unique {
+						continue
+					}
+					hasNullable := false
+					for _, indexKey := range index.Keys {
+						if colDef, ok := ct.ColDefs[indexKey.ColId]; !ok || !colDef.NotNull {
+							hasNullable = true
+							break
 						}
-						primaryKeyPopulated = true
-						ct.Indexes = append(ct.Indexes[:i], ct.Indexes[i+1:]...)
+					}
+					if !hasNullable {
+						chosenIdx = i
+						chosenNullable = false
 						break
 					}
+					if chosenIdx == -1 {
+						chosenIdx = i
+						chosenNullable = true
+					}
+				}
+				if chosenIdx != -1 {
+					index := ct.Indexes[chosenIdx]
+					issue := UniqueIndexPrimaryKey
+					if chosenNullable {
+						issue = UniqueIndexPrimaryKeyNullable
+					}
+					for _, indexKey := range index.Keys {
+						ct.PrimaryKeys = append(ct.PrimaryKeys, ddl.IndexKey{ColId: indexKey.ColId, Desc: indexKey.Desc, Order: indexKey.Order})
+						conv.UniquePKey[t] = append(conv.UniquePKey[t], indexKey.ColId)
+						addMissingPrimaryKeyWarning(ct.Id, indexKey.ColId, conv, issue)
+					}
+					primaryKeyPopulated = true
+					ct.Indexes = append(ct.Indexes[:chosenIdx], ct.Indexes[chosenIdx+1:]...)
 				}
 			}
 			if !primaryKeyPopulated {
