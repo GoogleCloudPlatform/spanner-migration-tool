@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"slices"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -916,4 +917,138 @@ func TestGetTableName(t *testing.T) {
 	isi := InfoSchemaImpl{}
 	assert.Equal(t, "orders", isi.GetTableName("dbo", "orders"))
 	assert.Equal(t, "orders", isi.GetTableName("dimension", "orders"))
+}
+
+func TestSequenceDefault(t *testing.T) {
+	tests := []struct {
+		name       string
+		def        sql.NullString
+		srcType    schema.Type
+		wantSchema string
+		want       string
+		ok         bool
+	}{
+		{"schema-qualified, bracketed", sql.NullString{String: "(NEXT VALUE FOR [dbo].[items_seq])", Valid: true}, schema.Type{Name: "int", Mods: []int64{10}}, "dbo", "items_seq", true},
+		{"unqualified", sql.NullString{String: "(NEXT VALUE FOR items_seq)", Valid: true}, schema.Type{Name: "bigint", Mods: []int64{19}}, "", "items_seq", true},
+		{"database-qualified, lower case", sql.NullString{String: "(next value for [shop].[sales].[order seq])", Valid: true}, schema.Type{Name: "smallint", Mods: []int64{5}}, "sales", "order seq", true},
+		{"no parentheses", sql.NullString{String: "NEXT VALUE FOR dbo.items_seq", Valid: true}, schema.Type{Name: "tinyint", Mods: []int64{3}}, "dbo", "items_seq", true},
+		{"decimal(18,0) maps to INT64", sql.NullString{String: "(NEXT VALUE FOR [dbo].[items_seq])", Valid: true}, schema.Type{Name: "decimal", Mods: []int64{18}}, "dbo", "items_seq", true},
+		{"numeric(10,0) maps to INT64", sql.NullString{String: "(NEXT VALUE FOR [dbo].[items_seq])", Valid: true}, schema.Type{Name: "numeric", Mods: []int64{10}}, "dbo", "items_seq", true},
+		{"decimal(38,0) keeps the default path", sql.NullString{String: "(NEXT VALUE FOR [dbo].[items_seq])", Valid: true}, schema.Type{Name: "decimal", Mods: []int64{38}}, "", "", false},
+		{"decimal(10,2) keeps the default path", sql.NullString{String: "(NEXT VALUE FOR [dbo].[items_seq])", Valid: true}, schema.Type{Name: "decimal", Mods: []int64{10, 2}}, "", "", false},
+		{"other default", sql.NullString{String: "((10))", Valid: true}, schema.Type{Name: "int", Mods: []int64{10}}, "", "", false},
+		{"expression around NEXT VALUE FOR", sql.NullString{String: "((NEXT VALUE FOR [dbo].[items_seq])+(1))", Valid: true}, schema.Type{Name: "int", Mods: []int64{10}}, "", "", false},
+		{"no default", sql.NullString{}, schema.Type{Name: "int", Mods: []int64{10}}, "", "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSchema, got, ok := sequenceDefault(tc.def, tc.srcType)
+			assert.Equal(t, tc.ok, ok)
+			assert.Equal(t, tc.wantSchema, gotSchema)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestAssignSequenceNames(t *testing.T) {
+	seqs := []sourceSequence{
+		{"sales", "order_seq"},
+		{"dbo", "items"},
+		{"dbo", "order_seq"},
+		{"hr", "emp_seq"},
+		{"sales", "emp_seq"},
+		{"dbo", "sales_order_seq"},
+	}
+	tables := []string{"Items", "orders"}
+	want := map[string]string{
+		"dbo.items":           "items_seq",         // a table has this name
+		"dbo.order_seq":       "order_seq",         // dbo keeps the plain name
+		"sales.order_seq":     "sales_order_seq_2", // sales_order_seq is taken by dbo.sales_order_seq
+		"dbo.sales_order_seq": "sales_order_seq",
+		"hr.emp_seq":          "hr_emp_seq", // no dbo: every schema is added
+		"sales.emp_seq":       "sales_emp_seq",
+	}
+	assert.Equal(t, want, assignSequenceNames(seqs, tables))
+	// The input order does not change the names.
+	slices.Reverse(seqs)
+	assert.Equal(t, want, assignSequenceNames(seqs, tables))
+}
+
+// sequenceMocks are the queries GetColumns runs once per conversion, when it
+// first finds a default drawn from a sequence.
+func sequenceMocks(seqs [][]driver.Value, tables [][]driver.Value) []mockSpec {
+	return []mockSpec{
+		{
+			query: "SELECT SCHEMA_NAME\\(schema_id\\), name FROM sys.sequences",
+			cols:  []string{"schema", "name"},
+			rows:  seqs,
+		},
+		{
+			query: "SELECT name FROM sys.tables (.+)",
+			cols:  []string{"name"},
+			rows:  tables,
+		},
+	}
+}
+
+func columnMocks(schemaName, table string, rows [][]driver.Value) []mockSpec {
+	return []mockSpec{
+		{
+			query: "SELECT (.+) FROM sys.computed_columns (.+)",
+			args:  []driver.Value{schemaName, table},
+			cols:  []string{"name", "definition", "is_persisted"},
+			rows:  [][]driver.Value{},
+		},
+		{
+			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
+			args:  []driver.Value{schemaName, table},
+			cols:  []string{"column_name", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_identity"},
+			rows:  rows,
+		},
+	}
+}
+
+// A default drawn from a sequence becomes a column that uses a Spanner
+// sequence, and the sequence is recorded once even if several columns use it.
+func TestGetColumns_SequenceDefault(t *testing.T) {
+	ms := columnMocks("dbo", "items", [][]driver.Value{
+		{"id", "int", "NO", "(NEXT VALUE FOR [dbo].[items_seq])", nil, 10, 0, 0},
+		{"alt_id", "bigint", "YES", "(NEXT VALUE FOR items_seq)", nil, 19, 0, 0},
+		{"amount", "decimal", "YES", "(NEXT VALUE FOR [dbo].[amount_seq])", nil, 18, 0, 0},
+		{"big", "decimal", "YES", "(NEXT VALUE FOR [dbo].[amount_seq])", nil, 38, 0, 0},
+		{"price", "decimal", "YES", "(NEXT VALUE FOR [dbo].[amount_seq])", nil, 10, 2, 0},
+		{"v", "int", "YES", nil, nil, 10, 0, 0},
+	})
+	ms = append(ms, sequenceMocks([][]driver.Value{{"dbo", "items_seq"}, {"dbo", "amount_seq"}, {"dbo", "unused_seq"}}, [][]driver.Value{{"items"}})...)
+	db := mkMockDB(t, ms)
+	conv := internal.MakeConv()
+	isi := InfoSchemaImpl{"testdb", db}
+	colDefs, colIds, err := isi.GetColumns(conv, common.SchemaAndName{Schema: "dbo", Name: "items"}, nil, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, 6, len(colIds))
+
+	for _, i := range []int{0, 1} {
+		c := colDefs[colIds[i]]
+		assert.Equal(t, ddl.AutoGenCol{Name: "items_seq", GenerationType: constants.SEQUENCE}, c.AutoGen, c.Name)
+		assert.False(t, c.DefaultValue.IsPresent, c.Name)
+	}
+	// decimal(18,0) maps to INT64, so it uses the sequence.
+	amount := colDefs[colIds[2]]
+	assert.Equal(t, ddl.AutoGenCol{Name: "amount_seq", GenerationType: constants.SEQUENCE}, amount.AutoGen)
+	assert.False(t, amount.DefaultValue.IsPresent)
+	// decimal(38,0) and decimal(10,2) map to NUMERIC and keep the default as
+	// is (the Spanner verifier rejects it).
+	for _, i := range []int{3, 4} {
+		c := colDefs[colIds[i]]
+		assert.Equal(t, ddl.AutoGenCol{}, c.AutoGen, c.Name)
+		assert.True(t, c.DefaultValue.IsPresent, c.Name)
+	}
+
+	// Only the sequences that a column uses are migrated.
+	var names []string
+	for id, seq := range conv.SrcSequences {
+		assert.Equal(t, id, seq.Id)
+		names = append(names, seq.Name)
+	}
+	assert.ElementsMatch(t, []string{"items_seq", "amount_seq"}, names)
 }

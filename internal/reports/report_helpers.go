@@ -569,7 +569,7 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 				case internal.SequenceCreated:
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
-						Description: fmt.Sprintf("Auto-Increment has been converted to Sequence '%s' for column '%s' in table '%s'. Set Skipped Range or Start with Counter to avoid duplicate value errors.", conv.SpSchema[tableId].ColDefs[colId].AutoGen.Name, spColName, conv.SpSchema[tableId].Name),
+						Description: fmt.Sprintf("Table '%s': Column '%s' takes its default from the Spanner sequence '%s'. %s", conv.SpSchema[tableId].Name, spColName, conv.SpSchema[tableId].ColDefs[colId].AutoGen.Name, IssueDB[i].Brief),
 					}
 					l = append(l, toAppend)
 				case internal.Timestamp:
@@ -942,7 +942,7 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.UniqueIndexPrimaryKeyNullable: {Severity: warning, batch: true, Category: "UNIQUE_INDEX_PRIMARY_KEY_NULLABLE",
 		CategoryDescription: "Primary Key is missing, nullable unique column(s) used as primary key (Spanner primary key allows at most one NULL)"},
 	internal.ArrayTypeNotSupported:        {Brief: "Array datatype migration is not fully supported. Please validate data after data migration", Severity: warning, Category: "ARRAY_TYPE_NOT_SUPPORTED"},
-	internal.SequenceCreated:              {Brief: "Auto Increment has been converted to Sequence, set Skipped Range or Start with Counter to avoid duplicate value errors", Severity: warning, Category: "SEQUENCE_CREATED"},
+	internal.SequenceCreated:              {Brief: "Spanner sequences are bit-reversed, so the source sequence's start value and increment are not kept. Set Skipped Range or Start with Counter to avoid duplicate value errors", Severity: warning, Category: "SEQUENCE_CREATED"},
 	internal.ForeignKeyOnDelete:           {Brief: "Spanner supports only ON DELETE CASCADE/NO ACTION", Severity: warning, Category: "FOREIGN_KEY_ACTIONS"},
 	internal.ForeignKeyOnUpdate:           {Brief: "Spanner supports only ON UPDATE NO ACTION", Severity: warning, Category: "FOREIGN_KEY_ACTIONS"},
 	internal.ForeignKeyActionNotSupported: {Brief: "Spanner Migration Tool supports foreign key action migration only for MySQL, PostgreSQL, and Oracle sources", Severity: warning, Category: "FOREIGN_KEY_ACTIONS"},

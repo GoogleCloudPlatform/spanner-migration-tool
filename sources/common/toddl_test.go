@@ -422,6 +422,7 @@ func Test_SchemaToSpannerSequenceHelper(t *testing.T) {
 		SkipRangeMax:     "2",
 		StartWithCounter: "3",
 	}
+	expectedConv.UsedNames["sequence1"] = true
 	tc := []struct {
 		expectedConv *internal.Conv
 		srcSequence  ddl.Sequence
