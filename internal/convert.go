@@ -196,6 +196,9 @@ const (
 	DependentObjectDropped
 	ReservedIndexName
 	TimestampOffsetDropped
+	ForeignKeyColumnTypeAligned
+	NumericIndexNotSupported
+	ForeignKeyTypeMismatch
 )
 
 const (
