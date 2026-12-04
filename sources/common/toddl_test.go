@@ -1877,15 +1877,15 @@ func TestSchemaToSpannerDDLHelper_ForeignKeyAndCheckConstraintStates(t *testing.
 			},
 			{
 				Category:    "DISABLED_OBJECT_SKIPPED",
-				Description: "Table 'CHILD': Foreign Key 'FK_DISABLED' is disabled in the source database and has been skipped",
+				Description: "Table 'CHILD': Foreign Key 'FK_DISABLED' is disabled, not validated or unusable in the source database and has been skipped",
 			},
 			{
 				Category:    "DISABLED_OBJECT_SKIPPED",
-				Description: "Table 'CHILD': Check constraint 'CK_QTY_DISABLED' is disabled in the source database and has been skipped",
+				Description: "Table 'CHILD': Check constraint 'CK_QTY_DISABLED' is disabled, not validated or unusable in the source database and has been skipped",
 			},
 			{
 				Category:    "DISABLED_OBJECT_SKIPPED",
-				Description: "Table 'CHILD': Index 'IDX_UNUSABLE' is disabled or unusable in the source database and has been skipped",
+				Description: "Table 'CHILD': Index 'IDX_UNUSABLE' is disabled, not validated or unusable in the source database and has been skipped",
 			},
 		}, childReport.Issues[0].IssueList)
 	}

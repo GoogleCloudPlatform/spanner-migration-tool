@@ -141,17 +141,20 @@ The tool preserves `NOT NULL` constraints, except on columns of the types listed
 ## Foreign Keys
 
 The tool maps SQL Server foreign key constraints to Spanner foreign key constraints, and
-preserves constraint names where possible. The `ON DELETE` and `ON UPDATE` actions of a
-SQL Server foreign key are not migrated: the Spanner foreign key is created without actions,
-and the report shows a warning for each table that has foreign keys. Foreign keys that are
-disabled in SQL Server are migrated as enforced foreign keys.
+preserves constraint names where possible. `ON DELETE CASCADE` is migrated. Spanner supports
+no other action, so `ON DELETE SET NULL`, `ON DELETE SET DEFAULT` and any `ON UPDATE` action
+other than `NO ACTION` become `NO ACTION`, with a warning in the report for each foreign key.
+Foreign keys that are disabled in SQL Server, or not trusted (their existing rows were not
+checked), are not migrated and are listed in the report. `NOT FOR REPLICATION` foreign keys
+are migrated.
 
 ## Check Constraints
 
 The tool migrates `CHECK` constraints that are enabled in SQL Server. Spanner checks each
 one, and any that it rejects is dropped with a warning in the report. Constraint names that
 are not valid in Spanner are changed to valid names. `CHECK` constraints that are disabled
-in SQL Server are not migrated.
+or not trusted in SQL Server are not migrated and are listed in the report. `NOT FOR
+REPLICATION` `CHECK` constraints are migrated.
 
 ## Secondary Indexes
 
@@ -163,10 +166,10 @@ SQL Server only requires them to be unique within a table, so a suffix is added 
 needed.
 
 XML, spatial, nonclustered columnstore, hash and full-text indexes have no Spanner equivalent
-and are skipped. Indexes that are disabled in SQL Server are skipped. The filter of a filtered
-index is not migrated, so the Spanner index covers all rows. Each of these cases is listed in
-the Unexpected Conditions section of the report. Hypothetical indexes (which hold no data)
-are skipped.
+and are skipped. The filter of a filtered index is not migrated, so the Spanner index covers
+all rows. Each of these cases is listed in the Unexpected Conditions section of the report.
+Clustered and nonclustered indexes that are disabled in SQL Server are skipped and listed in
+the report for their table. Hypothetical indexes (which hold no data) are skipped.
 
 ## Identity Columns
 
