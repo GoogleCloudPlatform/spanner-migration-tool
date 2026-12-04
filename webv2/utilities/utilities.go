@@ -124,40 +124,21 @@ func IsSchemaIssuePresent(schemaissue []internal.SchemaIssue, issue internal.Sch
 // RemoveSchemaIssues remove all  hotspot and interleaved from given list.
 // RemoveSchemaIssues is used when we are adding or removing primary key column from primary key.
 func RemoveSchemaIssues(schemaissue []internal.SchemaIssue) []internal.SchemaIssue {
-
-	switch {
-
-	case IsSchemaIssuePresent(schemaissue, internal.HotspotAutoIncrement):
-		schemaissue = RemoveSchemaIssue(schemaissue, internal.HotspotAutoIncrement)
-		fallthrough
-
-	case IsSchemaIssuePresent(schemaissue, internal.HotspotTimestamp):
-		schemaissue = RemoveSchemaIssue(schemaissue, internal.HotspotTimestamp)
-		fallthrough
-
-	case IsSchemaIssuePresent(schemaissue, internal.UniqueIndexPrimaryKey):
-		schemaissue = RemoveSchemaIssue(schemaissue, internal.UniqueIndexPrimaryKey)
-		fallthrough
-
-	case IsSchemaIssuePresent(schemaissue, internal.InterleavedOrder):
-		schemaissue = RemoveSchemaIssue(schemaissue, internal.InterleavedOrder)
-
-	case IsSchemaIssuePresent(schemaissue, internal.InterleavedNotInOrder):
-		schemaissue = RemoveSchemaIssue(schemaissue, internal.InterleavedNotInOrder)
-		fallthrough
-
-	case IsSchemaIssuePresent(schemaissue, internal.InterleavedAddColumn):
-		schemaissue = RemoveSchemaIssue(schemaissue, internal.InterleavedAddColumn)
-		fallthrough
-
-	case IsSchemaIssuePresent(schemaissue, internal.InterleavedRenameColumn):
-		schemaissue = RemoveSchemaIssue(schemaissue, internal.InterleavedRenameColumn)
-		fallthrough
-
-	case IsSchemaIssuePresent(schemaissue, internal.InterleavedChangeColumnSize):
-		schemaissue = RemoveSchemaIssue(schemaissue, internal.InterleavedChangeColumnSize)
+	for _, issue := range []internal.SchemaIssue{
+		internal.HotspotAutoIncrement,
+		internal.HotspotTimestamp,
+		internal.UniqueIndexPrimaryKey,
+		internal.UniqueIndexPrimaryKeyNullable,
+		internal.InterleavedOrder,
+		internal.InterleavedNotInOrder,
+		internal.InterleavedAddColumn,
+		internal.InterleavedRenameColumn,
+		internal.InterleavedChangeColumnSize,
+	} {
+		if IsSchemaIssuePresent(schemaissue, issue) {
+			schemaissue = RemoveSchemaIssue(schemaissue, issue)
+		}
 	}
-
 	return schemaissue
 }
 
