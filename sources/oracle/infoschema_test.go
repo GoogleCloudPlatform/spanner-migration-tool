@@ -670,6 +670,14 @@ func TestGetIndexesBatchExpressions(t *testing.T) {
 				{"VCOLS", "IDX_PART_UNUSABLE", "QTY", "ASC", "NONUNIQUE", nil, "NORMAL", "UNUSABLE", nil},
 				// Partitioned index with at least one USABLE partition keeps its 'N/A' status and is migrated.
 				{"VCOLS", "IDX_PART_USABLE", "PRICE", "ASC", "NONUNIQUE", nil, "NORMAL", "N/A", nil},
+				// Specialized index types (e.g. Oracle Text CONTEXT, Spatial, XMLIndex) have no Spanner equivalent and are skipped.
+				{"VCOLS", "IDX_TEXT_DOMAIN", "FIRST_NAME", "ASC", "NONUNIQUE", nil, "DOMAIN", "VALID", nil},
+				{"VCOLS", "IDX_TEXT_DOMAIN", "LAST_NAME", "ASC", "NONUNIQUE", nil, "DOMAIN", "VALID", nil},
+				{"VCOLS", "IDX_FUNC_DOMAIN", "FIRST_NAME", "ASC", "NONUNIQUE", nil, "FUNCTION-BASED DOMAIN", "VALID", nil},
+				{"VCOLS", "IDX_DOMAIN_UNUSABLE", "FIRST_NAME", "ASC", "NONUNIQUE", nil, "DOMAIN", "UNUSABLE", nil},
+				{"VCOLS", "IDX_VECTOR", "FIRST_NAME", "ASC", "NONUNIQUE", nil, "VECTOR", "VALID", nil},
+				// Bitmap and reverse-key indexes preserve lookup semantics and are still migrated.
+				{"VCOLS", "IDX_BITMAP", "LAST_NAME", "ASC", "NONUNIQUE", nil, "BITMAP", "VALID", nil},
 			},
 		},
 	}
@@ -698,15 +706,20 @@ func TestGetIndexesBatchExpressions(t *testing.T) {
 	for _, idx := range result["VCOLS"].Indexes {
 		byName[idx.Name] = idx
 	}
-	assert.Equal(t, 4, len(byName))
+	assert.Equal(t, 5, len(byName))
 	assert.Equal(t, []schema.Key{{ColId: "c4", Desc: false}}, byName["IDX_NORM"].Keys)
 	assert.Equal(t, []schema.Key{{ColId: "c1", Desc: true}, {ColId: "c4", Desc: false}}, byName["IDX_DESC"].Keys)
 	assert.Equal(t, []schema.Key{{ColId: "c5", Desc: false}}, byName["IDX_VCOL"].Keys)
 	assert.Equal(t, []schema.Key{{ColId: "c3", Desc: false}}, byName["IDX_PART_USABLE"].Keys)
+	assert.Equal(t, []schema.Key{{ColId: "c2", Desc: false}}, byName["IDX_BITMAP"].Keys)
 	assert.Equal(t, []string{"IDX_UNUSABLE", "IDX_DESC_DISABLED", "IDX_PART_UNUSABLE"}, result["VCOLS"].DisabledIndexes)
 	assert.Equal(t, int64(1), conv.Stats.Unexpected["Skipping function-based index IDX_FUNC on table VCOLS"])
 	assert.Equal(t, int64(1), conv.Stats.Unexpected["Skipping function-based index IDX_ARITH on table VCOLS"])
 	assert.Equal(t, int64(1), conv.Stats.Unexpected["Skipping function-based index IDX_MIXED on table VCOLS"])
+	assert.Equal(t, int64(1), conv.Stats.Unexpected["Skipping index IDX_TEXT_DOMAIN on table VCOLS: index type DOMAIN has no Spanner equivalent"])
+	assert.Equal(t, int64(1), conv.Stats.Unexpected["Skipping index IDX_FUNC_DOMAIN on table VCOLS: index type FUNCTION-BASED DOMAIN has no Spanner equivalent"])
+	assert.Equal(t, int64(1), conv.Stats.Unexpected["Skipping index IDX_DOMAIN_UNUSABLE on table VCOLS: index type DOMAIN has no Spanner equivalent"])
+	assert.Equal(t, int64(1), conv.Stats.Unexpected["Skipping index IDX_VECTOR on table VCOLS: index type VECTOR has no Spanner equivalent"])
 }
 
 func TestGetConstraintsBatchCheckExpressions(t *testing.T) {
