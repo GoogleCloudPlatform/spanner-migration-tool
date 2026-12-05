@@ -17,6 +17,7 @@ package common
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -1900,4 +1901,78 @@ func TestSchemaToSpannerDDLHelper_ForeignKeyAndCheckConstraintStates(t *testing.
 		internal.ForeignKeyOnDelete,
 		internal.ForeignKeyDeferrableNotSupported,
 	}, conv.SchemaIssues["t2"].TableLevelIssues)
+}
+
+// wideKeyTable returns a table with numCols VARCHAR columns. If unique is false
+// they form its primary key; otherwise the table has no primary key and a
+// unique index over them, which AddPrimaryKeys turns into the primary key.
+func wideKeyTable(numCols int, unique bool) schema.Table {
+	table := schema.Table{Name: "wide_pk", Id: "t1", ColDefs: map[string]schema.Column{}}
+	var keys []schema.Key
+	for i := 1; i <= numCols; i++ {
+		id := fmt.Sprintf("c%d", i)
+		table.ColIds = append(table.ColIds, id)
+		table.ColDefs[id] = schema.Column{Name: fmt.Sprintf("k%02d", i), Id: id, NotNull: true, Type: schema.Type{Name: "VARCHAR", Mods: []int64{10}}}
+		keys = append(keys, schema.Key{ColId: id, Order: i})
+	}
+	if unique {
+		table.Indexes = []schema.Index{{Name: "wide_uk", Id: "i1", Unique: true, Keys: keys}}
+	} else {
+		table.PrimaryKeys = keys
+	}
+	return table
+}
+
+func TestSchemaToSpannerDDL_PrimaryKeyColumnLimit(t *testing.T) {
+	tests := []struct {
+		name          string
+		srcTable      schema.Table
+		expectedIssue []reports.Issue
+	}{
+		{
+			name:     "primary key with 16 columns",
+			srcTable: wideKeyTable(16, false),
+		},
+		{
+			name:     "primary key with 17 columns",
+			srcTable: wideKeyTable(17, false),
+			expectedIssue: []reports.Issue{{
+				Category:    "PRIMARY_KEY_LIMIT_EXCEEDED",
+				Description: "Table 'wide_pk': the primary key has 17 columns, but Spanner allows at most 16, so Spanner will reject this table. Please remove columns from the primary key",
+			}},
+		},
+		{
+			name:     "unique index with 17 columns used as primary key",
+			srcTable: wideKeyTable(17, true),
+			expectedIssue: []reports.Issue{{
+				Category:    "PRIMARY_KEY_LIMIT_EXCEEDED",
+				Description: "Table 'wide_pk': the primary key has 17 columns, but Spanner allows at most 16, so Spanner will reject this table. Please remove columns from the primary key",
+			}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conv := internal.MakeConv()
+			conv.SetSchemaMode()
+			conv.SrcSchema[tc.srcTable.Id] = tc.srcTable
+			mockToddl := new(MockToDdl)
+			mockToddl.On("ToSpannerType", mock.Anything, "", mock.Anything, mock.Anything).Return(ddl.Type{Name: ddl.String, Len: 10}, []internal.SchemaIssue(nil))
+
+			ss := SchemaToSpannerImpl{}
+			assert.Nil(t, ss.SchemaToSpannerDDL(conv, mockToddl, internal.AdditionalSchemaAttributes{}))
+
+			// The table is still converted with its whole primary key.
+			assert.Equal(t, len(tc.srcTable.ColIds), len(conv.SpSchema["t1"].PrimaryKeys))
+
+			rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.POSTGRES, "testdb", conv, nil, true, true)
+			assert.Equal(t, 1, len(rep.TableReports))
+			var errorIssues []reports.Issue
+			for _, issues := range rep.TableReports[0].Issues {
+				if issues.IssueType == "Error" {
+					errorIssues = append(errorIssues, issues.IssueList...)
+				}
+			}
+			assert.Equal(t, tc.expectedIssue, errorIssues)
+		})
+	}
 }

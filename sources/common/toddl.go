@@ -41,6 +41,7 @@ import (
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/expressions_api"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/logger"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/schema"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/spanner/ddl"
 )
@@ -98,6 +99,7 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDL(conv *internal.Conv, toddl ToD
 	if attributes.IsSharded {
 		conv.AddShardIdColumn()
 	}
+	warnPrimaryKeyLimit(conv, tableIds)
 
 	if ss.DdlV != nil && conv.SpProjectId != "" && conv.SpInstanceId != "" {
 		// Process and verify Spanner DDL expressions
@@ -636,6 +638,19 @@ func cvtPrimaryKeys(srcKeys []schema.Key) []ddl.IndexKey {
 		spKeys = append(spKeys, ddl.IndexKey{ColId: k.ColId, Desc: k.Desc, Order: k.Order})
 	}
 	return spKeys
+}
+
+// warnPrimaryKeyLimit logs a warning for each table whose primary key has more
+// columns than Spanner allows, before any DDL is sent to Spanner. The schema
+// report lists these tables as errors.
+func warnPrimaryKeyLimit(conv *internal.Conv, tableIds []string) {
+	for _, id := range tableIds {
+		spTable, ok := conv.SpSchema[id]
+		if !ok || len(spTable.PrimaryKeys) <= ddl.MaxKeyColumns {
+			continue
+		}
+		logger.Log.Warn(fmt.Sprintf("Table %s: the primary key has %d columns, but Spanner allows at most %d, so Spanner will reject this table", spTable.Name, len(spTable.PrimaryKeys), ddl.MaxKeyColumns))
+	}
 }
 
 func appendTableLevelIssue(conv *internal.Conv, tableId string, issue internal.SchemaIssue) {
