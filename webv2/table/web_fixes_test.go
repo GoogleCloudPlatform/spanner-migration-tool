@@ -89,6 +89,13 @@ func TestRenameColumnInCheckConstraints(t *testing.T) {
 			"(`qty` > 0 AND `qty` < 10)", "c1", "quantity", "(`quantity` > 0 AND `quantity` < 10)"},
 		{"Number literal is not a reference", gsql, same("e3"), same("e3"),
 			"(e3 > 1e3)", "c1", "exp3", "(exp3 > 1e3)"},
+		{"Function with the column's name is not renamed", gsql, same("upper", "name"), same("upper", "name"),
+			"(UPPER(name) = name AND upper > 0 AND upper (name) <> '')", "c1", "upper_case",
+			"(UPPER(name) = name AND upper_case > 0 AND upper (name) <> '')"},
+		{"Column inside a function with the column's name is renamed", gsql, same("length"), same("length"),
+			"(LENGTH(length) > 0)", "c1", "len_col", "(LENGTH(len_col) > 0)"},
+		{"PostgreSQL function with the column's name is not renamed", pg, same("upper", "name"), same("upper", "name"),
+			`(UPPER("name") = "name" AND "upper" > 0)`, "c1", "upper_case", `(UPPER("name") = "name" AND "upper_case" > 0)`},
 
 		// --- String literals (GoogleSQL: '...' and "..." with backslash escapes) ---
 		{"Single-quoted literal with doubled quote", gsql, same("STATUS", "ACTIVE"), same("STATUS", "ACTIVE"),
