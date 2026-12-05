@@ -64,6 +64,25 @@ type Conv struct {
 	DefaultIdentityOptions ddl.IdentityOptions     // Default values to use for IDENTITY columns
 	NonPublicTables        []string                `json:",omitempty"` // Non-public schema tables skipped during migration.
 	NonPublicRefs          map[string][]string     `json:",omitempty"` // Source table name -> non-public schema tables it referenced.
+	DroppedDependents      map[string][]DroppedDependent `json:",omitempty"` // Table id -> indexes and foreign keys dropped because a column they used was deleted.
+}
+
+// DroppedDependentKind is the kind of object recorded in DroppedDependent.
+type DroppedDependentKind string
+
+const (
+	DroppedIndex      DroppedDependentKind = "Index"
+	DroppedForeignKey DroppedDependentKind = "Foreign key"
+)
+
+// DroppedDependent is an index or foreign key that was dropped because a
+// column it used was deleted. For a foreign key dropped because a column it
+// references was deleted, ReferTableName is the referenced table.
+type DroppedDependent struct {
+	Kind           DroppedDependentKind
+	Name           string
+	ColumnName     string
+	ReferTableName string `json:",omitempty"`
 }
 
 type InvalidCheckExp struct {
@@ -174,6 +193,7 @@ const (
 	PGBytesLengthNotSupported
 	NameCollision
 	UniqueIndexPrimaryKeyNullable
+	DependentObjectDropped
 )
 
 const (
