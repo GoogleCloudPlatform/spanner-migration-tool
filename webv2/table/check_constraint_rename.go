@@ -40,6 +40,24 @@ func renameColumnInCheckConstraints(conv *internal.Conv, tableId, colId, newName
 	if len(sp.CheckConstraints) == 0 {
 		return
 	}
+	names, caseInsensitive := checkConstraintColumnNames(conv, tableId, colId)
+	if len(names) == 0 {
+		return
+	}
+
+	isPg := conv.SpDialect == constants.DIALECT_POSTGRESQL
+	for i := range sp.CheckConstraints {
+		sp.CheckConstraints[i].Expr = renameInCheckExpr(sp.CheckConstraints[i].Expr, names, newName, caseInsensitive, isPg)
+	}
+	conv.SpSchema[tableId] = sp
+}
+
+// checkConstraintColumnNames returns the names by which CHECK constraints of
+// the table can refer to the column (its Spanner name, and its source name
+// unless another column now has that name), and whether to match them
+// case-insensitively. It returns no names if there is nothing to match.
+func checkConstraintColumnNames(conv *internal.Conv, tableId, colId string) ([]string, bool) {
+	sp := conv.SpSchema[tableId]
 	srcTable := conv.SrcSchema[tableId]
 
 	candidates := []string{}
@@ -52,7 +70,7 @@ func renameColumnInCheckConstraints(conv *internal.Conv, tableId, colId, newName
 		candidates = append(candidates, srcName)
 	}
 	if len(candidates) == 0 {
-		return
+		return nil, false
 	}
 
 	// Match case-insensitively unless another column has a name that differs
@@ -88,15 +106,7 @@ func renameColumnInCheckConstraints(conv *internal.Conv, tableId, colId, newName
 			}
 		}
 	}
-	if len(names) == 0 {
-		return
-	}
-
-	isPg := conv.SpDialect == constants.DIALECT_POSTGRESQL
-	for i := range sp.CheckConstraints {
-		sp.CheckConstraints[i].Expr = renameInCheckExpr(sp.CheckConstraints[i].Expr, names, newName, caseInsensitive, isPg)
-	}
-	conv.SpSchema[tableId] = sp
+	return names, caseInsensitive
 }
 
 var (
@@ -112,7 +122,27 @@ var (
 // renameInCheckExpr replaces whole-name matches of names in expr with newName,
 // outside string literals of the Spanner dialect.
 func renameInCheckExpr(expr string, names []string, newName string, caseInsensitive, isPg bool) string {
-	// Longest name first, so a name is not replaced by a shorter prefix of it.
+	var b strings.Builder
+	last := 0
+	for _, loc := range checkExprNameMatches(expr, names, caseInsensitive, isPg) {
+		b.WriteString(expr[last:loc[0]])
+		b.WriteString(newName)
+		last = loc[1]
+	}
+	b.WriteString(expr[last:])
+	return b.String()
+}
+
+// checkExprReferencesNames reports whether expr names one of names outside
+// string literals of the Spanner dialect.
+func checkExprReferencesNames(expr string, names []string, caseInsensitive, isPg bool) bool {
+	return len(checkExprNameMatches(expr, names, caseInsensitive, isPg)) > 0
+}
+
+// checkExprNameMatches returns the [start, end) positions in expr of the
+// whole-name matches of names, outside string literals of the Spanner dialect.
+func checkExprNameMatches(expr string, names []string, caseInsensitive, isPg bool) [][2]int {
+	// Longest name first, so a name is not matched by a shorter prefix of it.
 	sorted := append([]string(nil), names...)
 	sort.Slice(sorted, func(i, j int) bool { return len(sorted[i]) > len(sorted[j]) })
 	quoted := make([]string, len(sorted))
@@ -129,33 +159,32 @@ func renameInCheckExpr(expr string, names []string, newName string, caseInsensit
 		literalRe = pgStringLiteralRe
 	}
 
-	var b strings.Builder
+	var matches [][2]int
 	last := 0
 	for _, loc := range literalRe.FindAllStringIndex(expr, -1) {
-		b.WriteString(replaceWholeNames(expr[last:loc[0]], nameRe, newName))
-		b.WriteString(expr[loc[0]:loc[1]])
+		matches = appendWholeNameMatches(matches, expr[last:loc[0]], last, nameRe)
 		last = loc[1]
 	}
-	b.WriteString(replaceWholeNames(expr[last:], nameRe, newName))
-	return b.String()
+	return appendWholeNameMatches(matches, expr[last:], last, nameRe)
 }
 
-// replaceWholeNames replaces the matches of nameRe in s that are whole names,
-// that is, not preceded or followed by a name character. This works for names
-// that start or end with $ or #, such as Oracle PRICE$, where \b does not.
-func replaceWholeNames(s string, nameRe *regexp.Regexp, newName string) string {
-	var b strings.Builder
-	last := 0
+// appendWholeNameMatches appends the matches of nameRe in s (which starts at
+// offset in the expression) that are whole names, that is, not preceded or
+// followed by a name character. This works for names that start or end with $
+// or #, such as Oracle PRICE$, where \b does not. A name followed by optional
+// whitespace and '(' is a function call such as LENGTH(code), not a column
+// reference, so it is skipped.
+func appendWholeNameMatches(matches [][2]int, s string, offset int, nameRe *regexp.Regexp) [][2]int {
 	for _, loc := range nameRe.FindAllStringIndex(s, -1) {
 		if (loc[0] > 0 && isNameByte(s[loc[0]-1])) || (loc[1] < len(s) && isNameByte(s[loc[1]])) {
 			continue
 		}
-		b.WriteString(s[last:loc[0]])
-		b.WriteString(newName)
-		last = loc[1]
+		if strings.HasPrefix(strings.TrimLeft(s[loc[1]:], " \t\r\n"), "(") {
+			continue
+		}
+		matches = append(matches, [2]int{offset + loc[0], offset + loc[1]})
 	}
-	b.WriteString(s[last:])
-	return b.String()
+	return matches
 }
 
 // isNameByte reports whether c can be part of a name. Bytes of multi-byte
