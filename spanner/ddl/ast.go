@@ -64,6 +64,9 @@ const (
 	// BytesMaxLength represents maximum allowed BYTES length.
 	BytesMaxLength        = 10485760
 	MaxNonKeyColumnLength = 1677721600
+	// MaxKeyColumns is the maximum number of columns in a table's primary key,
+	// and in an index key (counting the base table's primary key columns).
+	MaxKeyColumns = 16
 
 	// Types specific to Spanner with postgresql dialect, when they differ from
 	// Spanner with google_standard_sql.
