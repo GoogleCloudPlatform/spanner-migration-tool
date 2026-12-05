@@ -18,8 +18,12 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"weak"
 
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
@@ -30,6 +34,13 @@ import (
 )
 
 var bracketIdentRegex = regexp.MustCompile(`\[([^\]\[]+)\]`)
+
+// nextValueForReg matches a column default that draws from a sequence, e.g.
+// NEXT VALUE FOR [dbo].[items_seq], once the outer parentheses are removed.
+var nextValueForReg = regexp.MustCompile(`(?i)^NEXT\s+VALUE\s+FOR\s+((?:\[[^\]]+\]|[^\s.\[\]()]+)(?:\s*\.\s*(?:\[[^\]]+\]|[^\s.\[\]()]+)){0,2})$`)
+
+// sequenceNamePartReg matches one part of a (possibly qualified) sequence name.
+var sequenceNamePartReg = regexp.MustCompile(`\[[^\]]+\]|[^\s.\[\]()]+`)
 
 type sqlServerComputedCol struct {
 	definition  string
@@ -399,6 +410,193 @@ func (isi InfoSchemaImpl) GetTables() ([]common.SchemaAndName, error) {
 	return tables, nil
 }
 
+// sequenceDefault returns the schema (empty if the default does not name one)
+// and name of the sequence that a column default draws from
+// (NEXT VALUE FOR [schema].[seq]). Only columns that map to INT64 are matched,
+// since a Spanner sequence returns INT64. Other defaults are left to the
+// default value handling.
+func sequenceDefault(colDefault sql.NullString, srcType schema.Type) (string, string, bool) {
+	if !colDefault.Valid {
+		return "", "", false
+	}
+	switch strings.ToLower(srcType.Name) {
+	case "tinyint", "smallint", "int", "bigint":
+	case "decimal", "numeric":
+		if classifyNumeric(srcType.Mods) != numberFitsInt64 {
+			return "", "", false
+		}
+	default:
+		return "", "", false
+	}
+	m := nextValueForReg.FindStringSubmatch(trimOuterParens(colDefault.String))
+	if m == nil {
+		return "", "", false
+	}
+	parts := sequenceNamePartReg.FindAllString(m[1], -1)
+	for i := range parts {
+		parts[i] = strings.TrimSuffix(strings.TrimPrefix(parts[i], "["), "]")
+	}
+	name := parts[len(parts)-1]
+	schemaName := ""
+	if len(parts) > 1 {
+		schemaName = parts[len(parts)-2]
+	}
+	return schemaName, name, name != ""
+}
+
+// sourceSequence is a sequence in the source database.
+type sourceSequence struct {
+	schema, name string
+}
+
+// sequenceKey is the key of a source sequence in the map of Spanner names.
+func sequenceKey(schemaName, name string) string {
+	return strings.ToLower(schemaName + "." + name)
+}
+
+// assignSequenceNames gives each source sequence its Spanner name, keyed by
+// sequenceKey. Sequences are named in sorted order, so the names are the same
+// on every run:
+//   - the sequence name, if no other schema has a sequence with that name;
+//     otherwise dbo keeps the plain name and other schemas get schema_name;
+//   - "_seq" is appended if the name is the name of a source table;
+//   - a number is appended to a name that is still taken.
+func assignSequenceNames(seqs []sourceSequence, tables []string) map[string]string {
+	sorted := slices.Clone(seqs)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sequenceKey(sorted[i].schema, sorted[i].name) < sequenceKey(sorted[j].schema, sorted[j].name)
+	})
+	schemasPerName := map[string]int{}
+	for _, s := range sorted {
+		schemasPerName[strings.ToLower(s.name)]++
+	}
+	tableNames := map[string]bool{}
+	for _, t := range tables {
+		fixed, _ := internal.FixName(t)
+		tableNames[strings.ToLower(t)] = true
+		tableNames[strings.ToLower(fixed)] = true
+	}
+	used := map[string]bool{}
+	names := map[string]string{}
+	for _, s := range sorted {
+		base := s.name
+		if schemasPerName[strings.ToLower(s.name)] > 1 && !strings.EqualFold(s.schema, "dbo") {
+			base = s.schema + "_" + s.name
+		}
+		name, _ := internal.FixName(base)
+		if tableNames[strings.ToLower(name)] {
+			name += "_seq"
+		}
+		candidate := name
+		for i := 2; used[strings.ToLower(candidate)] || tableNames[strings.ToLower(candidate)]; i++ {
+			candidate = fmt.Sprintf("%s_%d", name, i)
+		}
+		used[strings.ToLower(candidate)] = true
+		names[sequenceKey(s.schema, s.name)] = candidate
+	}
+	return names
+}
+
+// sequenceNamer holds the Spanner names of the source sequences for one
+// conversion. The names are read once, when the first column default that
+// uses a sequence is found.
+type sequenceNamer struct {
+	once  sync.Once
+	names map[string]string // sequenceKey -> Spanner name
+	// mu guards added and conv.SrcSequences: GetColumns runs in parallel for
+	// several tables.
+	mu    sync.Mutex
+	added map[string]bool // Spanner names already in conv.SrcSequences
+}
+
+var (
+	sequenceNamersMu sync.Mutex
+	// sequenceNamers has one entry per conversion. The key is a weak pointer,
+	// so the entry does not keep the conversion alive, and it is removed when
+	// the conversion is freed.
+	sequenceNamers = map[weak.Pointer[internal.Conv]]*sequenceNamer{}
+)
+
+func getSequenceNamer(conv *internal.Conv) *sequenceNamer {
+	key := weak.Make(conv)
+	sequenceNamersMu.Lock()
+	defer sequenceNamersMu.Unlock()
+	if n, ok := sequenceNamers[key]; ok {
+		return n
+	}
+	n := &sequenceNamer{added: map[string]bool{}}
+	sequenceNamers[key] = n
+	runtime.AddCleanup(conv, func(k weak.Pointer[internal.Conv]) {
+		sequenceNamersMu.Lock()
+		defer sequenceNamersMu.Unlock()
+		delete(sequenceNamers, k)
+	}, key)
+	return n
+}
+
+// getSequencesAndTables returns all sequences and table names in the source
+// database.
+func (isi InfoSchemaImpl) getSequencesAndTables() ([]sourceSequence, []string, error) {
+	rows, err := isi.Db.Query(`SELECT SCHEMA_NAME(schema_id), name FROM sys.sequences`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("couldn't get sequences: %w", err)
+	}
+	defer rows.Close()
+	var seqs []sourceSequence
+	for rows.Next() {
+		var s sourceSequence
+		if err := rows.Scan(&s.schema, &s.name); err != nil {
+			return nil, nil, fmt.Errorf("couldn't read sequence: %w", err)
+		}
+		seqs = append(seqs, s)
+	}
+	tableRows, err := isi.Db.Query(`SELECT name FROM sys.tables WHERE type = 'U' AND is_ms_shipped = 0 AND name <> 'sysdiagrams'`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("couldn't get tables: %w", err)
+	}
+	defer tableRows.Close()
+	var tables []string
+	for tableRows.Next() {
+		var t string
+		if err := tableRows.Scan(&t); err != nil {
+			return nil, nil, fmt.Errorf("couldn't read table: %w", err)
+		}
+		tables = append(tables, t)
+	}
+	return seqs, tables, nil
+}
+
+// registerSequence returns the Spanner name of a source sequence and records
+// the sequence in conv.SrcSequences, so that a Spanner sequence is created for
+// it. If the sequence is not in the source database, it is not recorded, and
+// GetColumnAutoGen reports the column.
+func (isi InfoSchemaImpl) registerSequence(conv *internal.Conv, schemaName, seqName string) string {
+	n := getSequenceNamer(conv)
+	n.once.Do(func() {
+		seqs, tables, err := isi.getSequencesAndTables()
+		if err != nil {
+			conv.Unexpected(err.Error())
+		}
+		n.names = assignSequenceNames(seqs, tables)
+	})
+	name, ok := n.names[sequenceKey(schemaName, seqName)]
+	if !ok {
+		fixed, _ := internal.FixName(seqName)
+		return fixed
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.added[name] {
+		if conv.SrcSequences == nil {
+			conv.SrcSequences = make(map[string]ddl.Sequence)
+		}
+		id := internal.GenerateSequenceId()
+		conv.SrcSequences[id] = ddl.Sequence{Id: id, Name: name}
+		n.added[name] = true
+	}
+	return name
+}
+
 // GetColumns returns a list of Column objects and names
 func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAndName, constraints map[string][]string, primaryKeys []string) (map[string]schema.Column, []string, error) {
 	computedCols := isi.getComputedColumns(conv, table)
@@ -458,8 +656,20 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 				GenerationType: constants.IDENTITY,
 			}
 		}
+		srcType := toType(dataType, charMaxLen, numericPrecision, numericScale)
 		var defaultVal ddl.DefaultValue
-		if colDefault.Valid && strings.TrimSpace(colDefault.String) != "" && !isNullDefault(colDefault.String) {
+		if seqSchema, seqName, ok := sequenceDefault(colDefault, srcType); ok && colAutoGen.Name == "" {
+			// A default drawn from a sequence becomes a default drawn from a
+			// Spanner sequence created for it. An unqualified sequence name
+			// is in the table's schema.
+			if seqSchema == "" {
+				seqSchema = table.Schema
+			}
+			colAutoGen = ddl.AutoGenCol{
+				Name:           isi.registerSequence(conv, seqSchema, seqName),
+				GenerationType: constants.SEQUENCE,
+			}
+		} else if colDefault.Valid && strings.TrimSpace(colDefault.String) != "" && !isNullDefault(colDefault.String) {
 			defaultVal = ddl.DefaultValue{
 				IsPresent: true,
 				Value: ddl.Expression{
@@ -487,7 +697,7 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 		c := schema.Column{
 			Id:              colId,
 			Name:            colName,
-			Type:            toType(dataType, charMaxLen, numericPrecision, numericScale),
+			Type:            srcType,
 			NotNull:         strings.ToUpper(isNullable) == "NO",
 			Ignored:         ignored,
 			AutoGen:         colAutoGen,
@@ -583,7 +793,7 @@ func (isi InfoSchemaImpl) getCheckConstraints(conv *internal.Conv, table common.
 			cc.definition 
 		FROM sys.check_constraints cc 
 		WHERE cc.parent_object_id = OBJECT_ID(QUOTENAME(@p1) + '.' + QUOTENAME(@p2))
-			AND cc.is_disabled = 0
+			AND cc.is_disabled = 0 AND (cc.is_not_trusted = 0 OR cc.is_not_for_replication = 1) -- the others are reported by GetDisabledObjects
 		ORDER BY cc.name;
 	`
 	rows, err := isi.Db.Query(q, table.Schema, table.Name)
@@ -601,10 +811,11 @@ func (isi InfoSchemaImpl) getCheckConstraints(conv *internal.Conv, table common.
 		if name == "" || definition == "" {
 			continue
 		}
-		fixedName, _ := internal.FixName(name)
+		// The source name is kept as is: the Spanner name is fixed when the
+		// constraint is converted, so the report can list the rename.
 		checkConstraints = append(checkConstraints, schema.CheckConstraint{
 			Id:     internal.GenerateCheckConstrainstId(),
-			Name:   fixedName,
+			Name:   name,
 			Expr:   sanitizeSQLServerExpression(definition, true),
 			ExprId: internal.GenerateExpressionId(),
 		})
@@ -620,11 +831,14 @@ func (isi InfoSchemaImpl) GetForeignKeys(conv *internal.Conv, table common.Schem
 		OBJECT_NAME (FK.referenced_object_id) AS [referenced_table],
 		COL_NAME(FKC.parent_object_id, FKC.parent_column_id) AS [column],  
 		COL_NAME(FKC.referenced_object_id, FKC.referenced_column_id) AS [referenced_column],  
-		FK.name AS [foreign_key_name]
+		FK.name AS [foreign_key_name],
+		FK.delete_referential_action_desc,
+		FK.update_referential_action_desc
 	FROM sys.foreign_keys AS FK  
 	INNER JOIN sys.foreign_key_columns AS FKC   
     ON FK.object_id = FKC.constraint_object_id  
 	WHERE FK.parent_object_id = OBJECT_ID(QUOTENAME(@p1) + '.' + QUOTENAME(@p2))
+		AND FK.is_disabled = 0 AND (FK.is_not_trusted = 0 OR FK.is_not_for_replication = 1) -- the others are reported by GetDisabledObjects
 	ORDER BY FK.name, FKC.constraint_column_id;
 	`
 
@@ -634,11 +848,11 @@ func (isi InfoSchemaImpl) GetForeignKeys(conv *internal.Conv, table common.Schem
 	}
 	defer rows.Close()
 	var refTable common.SchemaAndName
-	var col, refCol, fKeyName string
+	var col, refCol, fKeyName, onDelete, onUpdate string
 	fKeys := make(map[string]common.FkConstraint)
 	var keyNames []string
 	for rows.Next() {
-		err := rows.Scan(&refTable.Schema, &refTable.Name, &col, &refCol, &fKeyName)
+		err := rows.Scan(&refTable.Schema, &refTable.Name, &col, &refCol, &fKeyName, &onDelete, &onUpdate)
 		if err != nil {
 			conv.Unexpected(fmt.Sprintf("Can't scan: %v", err))
 			continue
@@ -651,7 +865,7 @@ func (isi InfoSchemaImpl) GetForeignKeys(conv *internal.Conv, table common.Schem
 			fKeys[fKeyName] = fk
 			continue
 		}
-		fKeys[fKeyName] = common.FkConstraint{Name: fKeyName, Table: tableName, Refcols: []string{refCol}, Cols: []string{col}}
+		fKeys[fKeyName] = common.FkConstraint{Name: fKeyName, Table: tableName, Refcols: []string{refCol}, Cols: []string{col}, OnDelete: toFkAction(onDelete), OnUpdate: toFkAction(onUpdate)}
 		keyNames = append(keyNames, fKeyName)
 	}
 
@@ -663,9 +877,85 @@ func (isi InfoSchemaImpl) GetForeignKeys(conv *internal.Conv, table common.Schem
 				Name:             fKeys[k].Name,
 				ColumnNames:      fKeys[k].Cols,
 				ReferTableName:   fKeys[k].Table,
-				ReferColumnNames: fKeys[k].Refcols})
+				ReferColumnNames: fKeys[k].Refcols,
+				OnDelete:         fKeys[k].OnDelete,
+				OnUpdate:         fKeys[k].OnUpdate})
 	}
 	return foreignKeys, nil
+}
+
+// toFkAction converts a referential action as reported by
+// sys.foreign_keys.*_referential_action_desc (NO_ACTION, CASCADE, SET_NULL,
+// SET_DEFAULT) to the form used by the other sources (constants.FK_*).
+func toFkAction(desc string) string {
+	switch strings.ToUpper(strings.TrimSpace(desc)) {
+	case "NO_ACTION":
+		return constants.FK_NO_ACTION
+	case "CASCADE":
+		return constants.FK_CASCADE
+	case "SET_NULL":
+		return constants.FK_SET_NULL
+	case "SET_DEFAULT":
+		return constants.FK_SET_DEFAULT
+	}
+	return strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(desc)), "_", " ")
+}
+
+// GetDisabledObjects returns the names of the table's foreign keys and CHECK
+// constraints that are disabled or not trusted, and of its disabled indexes.
+// They are not migrated (GetForeignKeys, GetConstraints and GetIndexes skip
+// them) and are reported instead.
+//
+// A constraint is not trusted when its existing rows were not checked (it was
+// added WITH NOCHECK, or enabled again without WITH CHECK), so the data may
+// violate it. A NOT FOR REPLICATION constraint is also marked as not trusted,
+// but it is enforced for normal writes, so it is migrated.
+//
+// Only the indexes that GetIndexes would otherwise convert (row-store
+// clustered or nonclustered, not the primary key, not hypothetical) are
+// returned: GetIndexes reports the other index types as Unexpected.
+func (isi InfoSchemaImpl) GetDisabledObjects(conv *internal.Conv, table common.SchemaAndName) (foreignKeys, checkConstraints, indexes []string, err error) {
+	q := `
+		SELECT 'FK' AS kind, fk.name FROM sys.foreign_keys fk
+		WHERE fk.parent_object_id = OBJECT_ID(QUOTENAME(@p1) + '.' + QUOTENAME(@p2))
+			AND (fk.is_disabled = 1 OR (fk.is_not_trusted = 1 AND fk.is_not_for_replication = 0))
+		UNION ALL
+		SELECT 'CHECK' AS kind, cc.name FROM sys.check_constraints cc
+		WHERE cc.parent_object_id = OBJECT_ID(QUOTENAME(@p1) + '.' + QUOTENAME(@p2))
+			AND (cc.is_disabled = 1 OR (cc.is_not_trusted = 1 AND cc.is_not_for_replication = 0))
+		UNION ALL
+		SELECT 'INDEX' AS kind, IX.name FROM sys.indexes IX
+		INNER JOIN sys.tables TAB ON IX.object_id = TAB.object_id
+		WHERE IX.is_primary_key = 0
+			AND TAB.is_ms_shipped = 0
+			AND TAB.name = @p2
+			AND TAB.schema_id = SCHEMA_ID(@p1)
+			AND IX.type IN (1, 2) -- 1: clustered, 2: nonclustered (row-store)
+			AND IX.is_hypothetical = 0
+			AND IX.is_disabled = 1
+		ORDER BY kind, name;
+	`
+	rows, err := isi.Db.Query(q, table.Schema, table.Name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer rows.Close()
+	var kind, name string
+	for rows.Next() {
+		if err := rows.Scan(&kind, &name); err != nil {
+			conv.Unexpected(fmt.Sprintf("Can't scan disabled object: %v", err))
+			continue
+		}
+		switch kind {
+		case "FK":
+			foreignKeys = append(foreignKeys, name)
+		case "CHECK":
+			checkConstraints = append(checkConstraints, name)
+		case "INDEX":
+			indexes = append(indexes, name)
+		}
+	}
+	return foreignKeys, checkConstraints, indexes, rows.Err()
 }
 
 // GetIndexes return a list of all indexes for the specified table.
@@ -708,7 +998,8 @@ func (isi InfoSchemaImpl) GetIndexes(conv *internal.Conv, table common.SchemaAnd
 	//   - an index of a type other than a row-store B-tree (XML, spatial,
 	//     columnstore, hash; full-text indexes are reported separately by
 	//     reportFullTextIndex),
-	//   - an index that is disabled in the source,
+	//   - an index that is disabled in the source (GetDisabledObjects
+	//     reports it),
 	//   - an index that references a column not present in colNameIdMap (e.g. a
 	//     HIDDEN temporal period column filtered out by GetColumns).
 	skipped := make(map[string]bool)
@@ -734,7 +1025,6 @@ func (isi InfoSchemaImpl) GetIndexes(conv *internal.Conv, table common.SchemaAnd
 				conv.Unexpected(fmt.Sprintf("Skipping index %s on table %s.%s: index type %s has no Spanner equivalent", name, table.Schema, table.Name, strings.ToUpper(strings.TrimSpace(typeDesc))))
 			case isDisabled == "true" || isDisabled == "1":
 				skipped[name] = true
-				conv.Unexpected(fmt.Sprintf("Skipping index %s on table %s.%s: it is disabled in the source database", name, table.Schema, table.Name))
 			case filterDefinition.Valid && filter != "":
 				msg := fmt.Sprintf("Index %s on table %s.%s has the filter %s, which is not migrated: the Spanner index covers all rows", name, table.Schema, table.Name, filter)
 				if indexMap[name].Unique {
