@@ -184,15 +184,21 @@ func TestGenerateSrcSchema(t *testing.T) {
 			rows:  [][]driver.Value{{1}},
 		},
 		{
-			query: regexp.QuoteMeta(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, IDENTITY_COLUMN, VIRTUAL_COLUMN 
+			query: regexp.QuoteMeta(`SELECT COUNT(*) FROM all_tab_cols WHERE table_name = 'ALL_TAB_COLS' AND column_name = 'COLLATION'`),
+			args:  []driver.Value{},
+			cols:  []string{"COUNT"},
+			rows:  [][]driver.Value{{1}},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, IDENTITY_COLUMN, VIRTUAL_COLUMN, COLLATION 
 		FROM ALL_TAB_COLS 
 		WHERE OWNER = :1 AND TABLE_NAME IN (:2) AND USER_GENERATED = 'YES' 
 		ORDER BY TABLE_NAME, COLUMN_ID`),
 			args: []driver.Value{"TESTDB", "TEST_TABLE"},
-			cols: []string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "NULLABLE", "DATA_DEFAULT", "COL_LENGTH", "DATA_PRECISION", "DATA_SCALE", "IDENTITY_COLUMN", "VIRTUAL_COLUMN"},
+			cols: []string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "NULLABLE", "DATA_DEFAULT", "COL_LENGTH", "DATA_PRECISION", "DATA_SCALE", "IDENTITY_COLUMN", "VIRTUAL_COLUMN", "COLLATION"},
 			rows: [][]driver.Value{
-				{"TEST_TABLE", "ID", "NUMBER", "N", `"TESTDB"."ISEQ$$_123".nextval`, nil, 38, 0, "YES", "NO"},
-				{"TEST_TABLE", "NAME", "VARCHAR2", "Y", "'ACTIVE' ", 50, nil, nil, "NO", "NO"},
+				{"TEST_TABLE", "ID", "NUMBER", "N", `"TESTDB"."ISEQ$$_123".nextval`, nil, 38, 0, "YES", "NO", nil},
+				{"TEST_TABLE", "NAME", "VARCHAR2", "Y", "'ACTIVE' ", 50, nil, nil, "NO", "NO", nil},
 			},
 		},
 		{
@@ -391,19 +397,24 @@ func TestGetColumnsBatchDefaults(t *testing.T) {
 			rows:  [][]driver.Value{{1}},
 		},
 		{
-			query: regexp.QuoteMeta(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, IDENTITY_COLUMN, VIRTUAL_COLUMN 
+			query: regexp.QuoteMeta(`SELECT COUNT(*) FROM all_tab_cols WHERE table_name = 'ALL_TAB_COLS' AND column_name = 'COLLATION'`),
+			cols:  []string{"COUNT"},
+			rows:  [][]driver.Value{{1}},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, IDENTITY_COLUMN, VIRTUAL_COLUMN, COLLATION 
 		FROM ALL_TAB_COLS 
 		WHERE OWNER = :1 AND TABLE_NAME IN (:2) AND USER_GENERATED = 'YES' 
 		ORDER BY TABLE_NAME, COLUMN_ID`),
 			args: []driver.Value{"TESTDB", "DEFS"},
-			cols: []string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "NULLABLE", "DATA_DEFAULT", "COL_LENGTH", "DATA_PRECISION", "DATA_SCALE", "IDENTITY_COLUMN", "VIRTUAL_COLUMN"},
+			cols: []string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "NULLABLE", "DATA_DEFAULT", "COL_LENGTH", "DATA_PRECISION", "DATA_SCALE", "IDENTITY_COLUMN", "VIRTUAL_COLUMN", "COLLATION"},
 			rows: [][]driver.Value{
-				{"DEFS", "ID", "NUMBER", "N", `"TESTDB"."ISEQ$$_1".nextval`, nil, 10, 0, "YES", "NO"},
-				{"DEFS", "STATUS", "VARCHAR2", "N", "'ACTIVE' ", 20, nil, nil, "NO", "NO"},
-				{"DEFS", "CREATED_AT", "TIMESTAMP(6)", "N", "SYSTIMESTAMP", nil, nil, 6, "NO", "NO"},
-				{"DEFS", "SEQ_COL", "NUMBER", "N", `"TESTDB"."ORD_SEQ"."NEXTVAL"`, nil, 10, 0, "NO", "NO"},
-				{"DEFS", "NULL_DEF", "VARCHAR2", "Y", "NULL", 20, nil, nil, "NO", "NO"},
-				{"DEFS", "VIRT_COL", "NUMBER", "Y", `"PRICE"*"QTY"`, nil, nil, nil, "NO", "YES"},
+				{"DEFS", "ID", "NUMBER", "N", `"TESTDB"."ISEQ$$_1".nextval`, nil, 10, 0, "YES", "NO", nil},
+				{"DEFS", "STATUS", "VARCHAR2", "N", "'ACTIVE' ", 20, nil, nil, "NO", "NO", nil},
+				{"DEFS", "CREATED_AT", "TIMESTAMP(6)", "N", "SYSTIMESTAMP", nil, nil, 6, "NO", "NO", nil},
+				{"DEFS", "SEQ_COL", "NUMBER", "N", `"TESTDB"."ORD_SEQ"."NEXTVAL"`, nil, 10, 0, "NO", "NO", nil},
+				{"DEFS", "NULL_DEF", "VARCHAR2", "Y", "NULL", 20, nil, nil, "NO", "NO", nil},
+				{"DEFS", "VIRT_COL", "NUMBER", "Y", `"PRICE"*"QTY"`, nil, nil, nil, "NO", "YES", nil},
 			},
 		},
 	}
@@ -441,6 +452,98 @@ func TestGetColumnsBatchDefaults(t *testing.T) {
 	assert.True(t, byName["VIRT_COL"].GeneratedColumn.IsPresent)
 	assert.Equal(t, ddl.GeneratedColVirtual, byName["VIRT_COL"].GeneratedColumn.Type)
 	assert.Equal(t, "PRICE*QTY", byName["VIRT_COL"].GeneratedColumn.Value.Statement)
+}
+
+// TestGetColumnsBatchCollation checks that a column declared with a collation
+// that does not compare by bytes (e.g. COLLATE BINARY_CI) keeps its collation in
+// the source schema, so that it can be reported, while BINARY and the default
+// USING_NLS_COMP are not kept.
+func TestGetColumnsBatchCollation(t *testing.T) {
+	ms := []mockSpec{
+		{
+			query: regexp.QuoteMeta(`SELECT COUNT(*) FROM all_tab_cols WHERE table_name = 'ALL_TAB_COLS' AND column_name = 'IDENTITY_COLUMN'`),
+			cols:  []string{"COUNT"},
+			rows:  [][]driver.Value{{1}},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT COUNT(*) FROM all_tab_cols WHERE table_name = 'ALL_TAB_COLS' AND column_name = 'COLLATION'`),
+			cols:  []string{"COUNT"},
+			rows:  [][]driver.Value{{1}},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, IDENTITY_COLUMN, VIRTUAL_COLUMN, COLLATION 
+		FROM ALL_TAB_COLS 
+		WHERE OWNER = :1 AND TABLE_NAME IN (:2) AND USER_GENERATED = 'YES' 
+		ORDER BY TABLE_NAME, COLUMN_ID`),
+			args: []driver.Value{"TESTDB", "ITEMS"},
+			cols: []string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "NULLABLE", "DATA_DEFAULT", "COL_LENGTH", "DATA_PRECISION", "DATA_SCALE", "IDENTITY_COLUMN", "VIRTUAL_COLUMN", "COLLATION"},
+			rows: [][]driver.Value{
+				{"ITEMS", "ID", "NUMBER", "N", nil, nil, 9, 0, "NO", "NO", nil},
+				{"ITEMS", "CODE", "CHAR", "Y", nil, 10, nil, nil, "NO", "NO", "BINARY_CI"},
+				{"ITEMS", "TITLE", "VARCHAR2", "Y", nil, 30, nil, nil, "NO", "NO", "BINARY_CI"},
+				{"ITEMS", "NOTE", "VARCHAR2", "Y", nil, 30, nil, nil, "NO", "NO", "USING_NLS_COMP"},
+				{"ITEMS", "TAG", "VARCHAR2", "Y", nil, 30, nil, nil, "NO", "NO", "BINARY"},
+			},
+		},
+	}
+	db := mkMockDB(t, ms)
+	defer db.Close()
+
+	conv := internal.MakeConv()
+	conv.SpDialect = constants.DIALECT_GOOGLESQL
+	isi := InfoSchemaImpl{DbName: "testdb", Db: db}
+	cols, err := isi.GetColumnsBatch(conv, []common.SchemaAndName{{Schema: "TESTDB", Name: "ITEMS"}})
+	assert.Nil(t, err)
+
+	byName := map[string]schema.Column{}
+	for _, c := range cols["ITEMS"].ColDefs {
+		byName[c.Name] = c
+	}
+	assert.Equal(t, "", byName["ID"].Collation)
+	assert.Equal(t, "BINARY_CI", byName["CODE"].Collation)
+	assert.Equal(t, "BINARY_CI", byName["TITLE"].Collation)
+	assert.Equal(t, "", byName["NOTE"].Collation)
+	assert.Equal(t, "", byName["TAG"].Collation)
+}
+
+// TestGetColumnsBatchNoCollationColumn checks that ALL_TAB_COLS.COLLATION is
+// not queried on Oracle releases before 12.2, which do not have it.
+func TestGetColumnsBatchNoCollationColumn(t *testing.T) {
+	ms := []mockSpec{
+		{
+			query: regexp.QuoteMeta(`SELECT COUNT(*) FROM all_tab_cols WHERE table_name = 'ALL_TAB_COLS' AND column_name = 'IDENTITY_COLUMN'`),
+			cols:  []string{"COUNT"},
+			rows:  [][]driver.Value{{1}},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT COUNT(*) FROM all_tab_cols WHERE table_name = 'ALL_TAB_COLS' AND column_name = 'COLLATION'`),
+			cols:  []string{"COUNT"},
+			rows:  [][]driver.Value{{0}},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, IDENTITY_COLUMN, VIRTUAL_COLUMN, NULL AS COLLATION 
+		FROM ALL_TAB_COLS 
+		WHERE OWNER = :1 AND TABLE_NAME IN (:2) AND USER_GENERATED = 'YES' 
+		ORDER BY TABLE_NAME, COLUMN_ID`),
+			args: []driver.Value{"TESTDB", "ITEMS"},
+			cols: []string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "NULLABLE", "DATA_DEFAULT", "COL_LENGTH", "DATA_PRECISION", "DATA_SCALE", "IDENTITY_COLUMN", "VIRTUAL_COLUMN", "COLLATION"},
+			rows: [][]driver.Value{
+				{"ITEMS", "CODE", "CHAR", "Y", nil, 10, nil, nil, "NO", "NO", nil},
+			},
+		},
+	}
+	db := mkMockDB(t, ms)
+	defer db.Close()
+
+	conv := internal.MakeConv()
+	isi := InfoSchemaImpl{DbName: "testdb", Db: db}
+	cols, err := isi.GetColumnsBatch(conv, []common.SchemaAndName{{Schema: "TESTDB", Name: "ITEMS"}})
+	assert.Nil(t, err)
+	if assert.Equal(t, 1, len(cols["ITEMS"].ColDefs)) {
+		for _, c := range cols["ITEMS"].ColDefs {
+			assert.Equal(t, "", c.Collation)
+		}
+	}
 }
 
 func TestToSpannerGeneratedExpr(t *testing.T) {

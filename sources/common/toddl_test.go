@@ -1549,6 +1549,57 @@ func TestCheckConstraintRenameReportedInNameChangesAndTableIssues(t *testing.T) 
 	}
 }
 
+// TestCollationNotMigratedReport checks that a column whose source collation
+// is not migrated (Spanner has no column collation) is reported as a warning
+// naming the column and its collation, instead of the table being rated as
+// mapped cleanly.
+func TestCollationNotMigratedReport(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SetSchemaMode()
+
+	srcTable := schema.Table{
+		Name:        "ITEMS",
+		Id:          "t1",
+		ColIds:      []string{"c1", "c2", "c3"},
+		PrimaryKeys: []schema.Key{{ColId: "c1", Order: 1}},
+		ColDefs: map[string]schema.Column{
+			"c1": {Name: "ID", Id: "c1", NotNull: true, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{10}}},
+			"c2": {Name: "CODE", Id: "c2", Type: schema.Type{Name: "CHAR", Mods: []int64{10}}, Collation: "BINARY_CI"},
+			"c3": {Name: "TITLE", Id: "c3", Type: schema.Type{Name: "VARCHAR2", Mods: []int64{30}}, Collation: "BINARY_CI"},
+		},
+	}
+	conv.SrcSchema["t1"] = srcTable
+
+	mockToddl := new(MockToDdl)
+	mockToddl.On("ToSpannerType", mock.Anything, "", mock.Anything, mock.Anything).Return(ddl.Type{Name: ddl.String, Len: 30}, []internal.SchemaIssue(nil))
+
+	ss := SchemaToSpannerImpl{}
+	assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, srcTable, false))
+	assert.Equal(t, []internal.SchemaIssue(nil), conv.SchemaIssues["t1"].ColumnLevelIssues["c1"])
+	assert.Equal(t, []internal.SchemaIssue{internal.CollationNotMigrated}, conv.SchemaIssues["t1"].ColumnLevelIssues["c2"])
+	assert.Equal(t, []internal.SchemaIssue{internal.CollationNotMigrated}, conv.SchemaIssues["t1"].ColumnLevelIssues["c3"])
+
+	rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.ORACLE, "testdb", conv, nil, true, true)
+	if assert.Equal(t, 1, len(rep.TableReports)) {
+		tr := rep.TableReports[0]
+		assert.Equal(t, int64(2), tr.SchemaReport.Warnings)
+		assert.NotEqual(t, "EXCELLENT", tr.SchemaReport.Rating)
+		if assert.Equal(t, 1, len(tr.Issues)) {
+			brief := "Spanner has no column collation and compares and sorts strings by their bytes, so comparisons and ordering on this column can differ from the source (e.g. a case-insensitive match no longer matches)"
+			assert.Equal(t, []reports.Issue{
+				{
+					Category:    "COLLATION_NOT_MIGRATED",
+					Description: "Table 'ITEMS': Column 'CODE' has the collation BINARY_CI in the source, which is not migrated. " + brief,
+				},
+				{
+					Category:    "COLLATION_NOT_MIGRATED",
+					Description: "Table 'ITEMS': Column 'TITLE' has the collation BINARY_CI in the source, which is not migrated. " + brief,
+				},
+			}, tr.Issues[0].IssueList)
+		}
+	}
+}
+
 func TestUniquePKeyReportUsesColumnNameInsteadOfColId(t *testing.T) {
 	conv := internal.MakeConv()
 	conv.SetSchemaMode()
