@@ -239,8 +239,22 @@ func ToSpannerOnUpdate(conv *Conv, srcTableId string, srcUpdateRule string) stri
 // (across the database). But in some source databases, such as MySQL,
 // they only have to be unique for a table. Hence we must map each source
 // constraint name to a unique spanner constraint name.
+//
+// Spanner also reserves the name PRIMARY_KEY for indexes (see
+// IsReservedIndexName), so an index with that name is renamed in the same way
+// as an index whose name is already used.
 func ToSpannerIndexName(conv *Conv, srcIndexName string) string {
-	return GetSpannerValidName(conv, srcIndexName)
+	return getSpannerValidName(conv, srcIndexName, true)
+}
+
+// reservedIndexName is the name of the pseudo-index that Spanner keeps for the
+// primary key of every table.
+const reservedIndexName = "PRIMARY_KEY"
+
+// IsReservedIndexName reports whether Spanner rejects name as the name of an
+// index. Spanner reserves PRIMARY_KEY in any letter case.
+func IsReservedIndexName(name string) bool {
+	return strings.EqualFold(name, reservedIndexName)
 }
 
 // Note that the check constraints names in spanner have to be globally unique
@@ -256,9 +270,16 @@ func ToSpannerCheckConstraintName(conv *Conv, srcCheckConstraintName string) str
 // we map from source dbs to Spanner since Spanner requires all these names to be
 // distinct and should not differ only in case.
 func GetSpannerValidName(conv *Conv, srcName string) string {
+	return getSpannerValidName(conv, srcName, false)
+}
+
+// getSpannerValidName implements GetSpannerValidName. If isIndex is true, a
+// name reserved by Spanner for indexes is renamed like a name already in use.
+func getSpannerValidName(conv *Conv, srcName string, isIndex bool) string {
 	spKeyName, _ := FixName(srcName)
-	if _, found := conv.UsedNames[strings.ToLower(spKeyName)]; found {
-		// spKeyName has been used before.
+	_, found := conv.UsedNames[strings.ToLower(spKeyName)]
+	if found || (isIndex && IsReservedIndexName(spKeyName)) {
+		// spKeyName has been used before or is reserved.
 		// Add unique postfix: use number of keys so far.
 		// However, there is a chance this has already been used,
 		// so need to iterate.

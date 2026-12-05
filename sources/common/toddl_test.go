@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
@@ -1900,4 +1901,57 @@ func TestSchemaToSpannerDDLHelper_ForeignKeyAndCheckConstraintStates(t *testing.
 		internal.ForeignKeyOnDelete,
 		internal.ForeignKeyDeferrableNotSupported,
 	}, conv.SchemaIssues["t2"].TableLevelIssues)
+}
+
+// An index named PRIMARY_KEY (in any letter case) is renamed, since Spanner
+// reserves that name, and the rename is reported (#1485).
+func TestSchemaToSpannerDDLHelper_ReservedIndexName(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SetSchemaMode()
+
+	srcTable := schema.Table{
+		Name:        "items",
+		Id:          "t1",
+		ColIds:      []string{"c1", "c2"},
+		PrimaryKeys: []schema.Key{{ColId: "c1", Order: 1}},
+		ColDefs: map[string]schema.Column{
+			"c1": {Name: "id", Id: "c1", NotNull: true, Type: schema.Type{Name: "int"}},
+			"c2": {Name: "v", Id: "c2", Type: schema.Type{Name: "varchar", Mods: []int64{10}}},
+		},
+		Indexes: []schema.Index{{Id: "i1", Name: "primary_key", Keys: []schema.Key{{ColId: "c2", Order: 1}}}},
+	}
+	conv.SrcSchema["t1"] = srcTable
+
+	mockToddl := new(MockToDdl)
+	mockToddl.On("ToSpannerType", mock.Anything, "", schema.Type{Name: "int"}, true).Return(ddl.Type{Name: ddl.Int64}, []internal.SchemaIssue(nil))
+	mockToddl.On("ToSpannerType", mock.Anything, "", schema.Type{Name: "varchar", Mods: []int64{10}}, false).Return(ddl.Type{Name: ddl.String, Len: 10}, []internal.SchemaIssue(nil))
+
+	ss := SchemaToSpannerImpl{}
+	assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, srcTable, false))
+
+	spIndexes := conv.SpSchema["t1"].Indexes
+	if !assert.Equal(t, 1, len(spIndexes)) {
+		return
+	}
+	spIndexName := spIndexes[0].Name
+	assert.False(t, strings.EqualFold(spIndexName, "PRIMARY_KEY"), spIndexName)
+
+	rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.MYSQL, "testdb", conv, nil, true, true)
+	assert.Equal(t, []reports.NameChange{
+		{
+			NameChangeType: "Index",
+			SourceTable:    "items",
+			OldName:        "primary_key",
+			NewName:        spIndexName,
+		},
+	}, rep.NameChanges)
+	if assert.Equal(t, 1, len(rep.TableReports)) && assert.Equal(t, 1, len(rep.TableReports[0].Issues)) {
+		assert.Equal(t, "Warning", rep.TableReports[0].Issues[0].IssueType)
+		assert.Equal(t, []reports.Issue{
+			{
+				Category:    "RESERVED_INDEX_NAME",
+				Description: "Spanner reserves the index name PRIMARY_KEY for the primary key of every table, Index 'primary_key' is mapped to '" + spIndexName + "' for table 'items'",
+			},
+		}, rep.TableReports[0].Issues[0].IssueList)
+	}
 }
