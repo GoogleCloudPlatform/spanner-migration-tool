@@ -194,6 +194,7 @@ const (
 	NameCollision
 	UniqueIndexPrimaryKeyNullable
 	DependentObjectDropped
+	NumericIndexNotSupported
 )
 
 const (

@@ -502,7 +502,7 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDLHelper(conv *internal.Conv, tod
 			totalNonKeyColumnSize += getColumnSize(ty.Name, ty.Len)
 		}
 	}
-	indexes := append(cvtIndexes(conv, srcTable.Id, srcTable.Indexes, spColIds, spColDef), identityPkIndexes...)
+	indexes := append(cvtIndexes(conv, srcTable.Id, srcTable.Indexes, spColIds, spColDef, columnLevelIssues), identityPkIndexes...)
 	if totalNonKeyColumnSize > ddl.MaxNonKeyColumnLength {
 		tableLevelIssues = append(tableLevelIssues, internal.RowLimitExceeded)
 	}
@@ -718,15 +718,39 @@ func CvtForeignKeysHelper(conv *internal.Conv, spTableName string, srcTableId st
 	return spKey, nil
 }
 
-func cvtIndexes(conv *internal.Conv, tableId string, srcIndexes []schema.Index, spColIds []string, spColDef map[string]ddl.ColumnDef) []ddl.CreateIndex {
+func cvtIndexes(conv *internal.Conv, tableId string, srcIndexes []schema.Index, spColIds []string, spColDef map[string]ddl.ColumnDef, columnLevelIssues map[string][]internal.SchemaIssue) []ddl.CreateIndex {
 	var spIndexes []ddl.CreateIndex
 	for _, srcIndex := range srcIndexes {
 		spIndex := CvtIndexHelper(conv, tableId, srcIndex, spColIds, spColDef)
 		if (!reflect.DeepEqual(spIndex, ddl.CreateIndex{})) {
 			spIndexes = append(spIndexes, spIndex)
+			continue
+		}
+		// The index was skipped because of its NUMERIC key columns: report
+		// them, so that the report can name the index.
+		for _, colId := range pgNumericIndexKeys(conv, srcIndex, spColDef) {
+			if findSchemaIssue(columnLevelIssues[colId], internal.NumericIndexNotSupported) == -1 {
+				columnLevelIssues[colId] = append(columnLevelIssues[colId], internal.NumericIndexNotSupported)
+			}
 		}
 	}
 	return spIndexes
+}
+
+// pgNumericIndexKeys returns the key columns of srcIndex that are NUMERIC on a
+// PostgreSQL-dialect database. Spanner PostgreSQL does not support indexes on
+// NUMERIC columns, so an index with such a key column is not migrated.
+func pgNumericIndexKeys(conv *internal.Conv, srcIndex schema.Index, spColDef map[string]ddl.ColumnDef) []string {
+	if conv.SpDialect != constants.DIALECT_POSTGRESQL {
+		return nil
+	}
+	var colIds []string
+	for _, k := range srcIndex.Keys {
+		if col, ok := spColDef[k.ColId]; ok && col.T.Name == ddl.Numeric {
+			colIds = append(colIds, k.ColId)
+		}
+	}
+	return colIds
 }
 
 func SrcTableToSpannerDDL(conv *internal.Conv, toddl ToDdl, srcTable schema.Table, ddlVerifier expressions_api.DDLVerifier) error {
