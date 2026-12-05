@@ -995,6 +995,55 @@ func TestGetIndexes_SkippedAndFilteredIndexes(t *testing.T) {
 	}
 }
 
+// In the PostgreSQL dialect, Spanner keeps a unique index's WHERE <col> IS NOT
+// NULL filter on its key columns, so a source filter that only excludes NULL
+// keys is not lost and must not be reported. Any other filter still is.
+func TestGetIndexes_FilteredIndexesPostgreSQLDialect(t *testing.T) {
+	ms := []mockSpec{
+		{
+			query: "SELECT (.+) FROM sys.indexes (.+)",
+			args:  []driver.Value{"items", "dbo"},
+			cols:  []string{"IX.name", "Column Name", "IX.is_unique", "IXC.is_descending_key", "IXC.is_included_column", "IX.type_desc", "IX.is_disabled", "IX.filter_definition"},
+			rows: [][]driver.Value{
+				// IS NOT NULL on every key column of a unique index: kept by Spanner.
+				{"ix_unique_not_null", "code", "1", "0", "0", "NONCLUSTERED", "0", "([code] IS NOT NULL)"},
+				{"ix_unique_not_null_2", "a", "1", "0", "0", "NONCLUSTERED", "0", "([a] IS NOT NULL AND [b] IS NOT NULL)"},
+				{"ix_unique_not_null_2", "b", "1", "0", "0", "NONCLUSTERED", "0", "([a] IS NOT NULL AND [b] IS NOT NULL)"},
+				// IS NOT NULL on only some key columns: not equivalent.
+				{"ix_unique_partial", "a", "1", "0", "0", "NONCLUSTERED", "0", "([a] IS NOT NULL)"},
+				{"ix_unique_partial", "b", "1", "0", "0", "NONCLUSTERED", "0", "([a] IS NOT NULL)"},
+				// Any other filter on a unique index: lost.
+				{"ix_unique_other", "code", "1", "0", "0", "NONCLUSTERED", "0", "([code]>(0))"},
+				// A non-unique index is not null-filtered by Spanner: lost.
+				{"ix_nonunique", "code", "0", "0", "0", "NONCLUSTERED", "0", "([code] IS NOT NULL)"},
+			},
+		},
+		{
+			query: "SELECT (.+) FROM sys.fulltext_indexes (.+)",
+			args:  []driver.Value{"dbo", "items"},
+			cols:  []string{"count"},
+			rows:  [][]driver.Value{{0}},
+		},
+	}
+	db := mkMockDB(t, ms)
+	conv := internal.MakeConv()
+	conv.SpDialect = constants.DIALECT_POSTGRESQL
+	isi := InfoSchemaImpl{"testdb", db}
+	indexes, err := isi.GetIndexes(conv, common.SchemaAndName{Schema: "dbo", Name: "items"}, map[string]string{"a": "c_a", "b": "c_b", "code": "c_code"})
+	assert.NoError(t, err)
+	assert.Equal(t, 5, len(indexes))
+
+	want := []string{
+		"Index ix_unique_partial on table dbo.items has the filter ([a] IS NOT NULL), which is not migrated: the Spanner index covers all rows, so as a unique index it can reject rows that the source allowed",
+		"Index ix_unique_other on table dbo.items has the filter ([code]>(0)), which is not migrated: the Spanner index covers all rows, so as a unique index it can reject rows that the source allowed",
+		"Index ix_nonunique on table dbo.items has the filter ([code] IS NOT NULL), which is not migrated: the Spanner index covers all rows",
+	}
+	assert.Equal(t, int64(len(want)), conv.Unexpecteds(), conv.Stats.Unexpected)
+	for _, w := range want {
+		assert.Equal(t, int64(1), conv.Stats.Unexpected[w], w)
+	}
+}
+
 // Hypothetical indexes (e.g. left by the Database Engine Tuning Advisor) hold
 // no data, so the query must filter them out. The mock only matches a query
 // that has the filter.
