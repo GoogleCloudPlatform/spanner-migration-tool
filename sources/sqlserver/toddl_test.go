@@ -16,6 +16,9 @@ package sqlserver
 
 import (
 	"context"
+	"database/sql/driver"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
@@ -570,5 +573,135 @@ func dropComments(t *ddl.CreateTable) {
 		cd := t.ColDefs[c]
 		cd.Comment = ""
 		t.ColDefs[c] = cd
+	}
+}
+
+// A column whose default draws from a source sequence uses a bit-reversed
+// Spanner sequence in both dialects, and the report notes it.
+func TestToSpannerDDL_SequenceDefault(t *testing.T) {
+	for _, tc := range []struct {
+		dialect string
+		seqDDL  string
+		colDDL  string
+	}{
+		{constants.DIALECT_GOOGLESQL, "CREATE SEQUENCE items_seq OPTIONS (sequence_kind='bit_reversed_positive')", "id INT64 NOT NULL  DEFAULT (GET_NEXT_SEQUENCE_VALUE(SEQUENCE items_seq))"},
+		{constants.DIALECT_POSTGRESQL, "CREATE SEQUENCE items_seq BIT_REVERSED_POSITIVE", "id INT8 NOT NULL  DEFAULT NEXTVAL('items_seq')"},
+	} {
+		t.Run(tc.dialect, func(t *testing.T) {
+			conv := internal.MakeConv()
+			conv.SpDialect = tc.dialect
+			conv.SrcSequences = map[string]ddl.Sequence{"s1": {Id: "s1", Name: "items_seq"}}
+			conv.SrcSchema = map[string]schema.Table{
+				"t1": {
+					Name:   "items",
+					Id:     "t1",
+					ColIds: []string{"c1", "c2"},
+					ColDefs: map[string]schema.Column{
+						"c1": {Name: "id", Id: "c1", Type: schema.Type{Name: "int"}, NotNull: true, AutoGen: ddl.AutoGenCol{Name: "items_seq", GenerationType: constants.SEQUENCE}},
+						"c2": {Name: "v", Id: "c2", Type: schema.Type{Name: "int"}},
+					},
+					PrimaryKeys: []schema.Key{{ColId: "c1"}},
+				},
+			}
+			mockAccessor := new(mocks.MockExpressionVerificationAccessor)
+			mockAccessor.On("VerifyExpressions", context.Background(), mock.Anything).Return(internal.VerifyExpressionsOutput{})
+			schemaToSpanner := common.SchemaToSpannerImpl{
+				ExpressionVerificationAccessor: mockAccessor,
+				DdlV:                           &expressions_api.MockDDLVerifier{},
+			}
+			assert.Nil(t, schemaToSpanner.SchemaToSpannerDDL(conv, ToDdlImpl{}, internal.AdditionalSchemaAttributes{}))
+
+			assert.Equal(t, ddl.AutoGenCol{Name: "items_seq", GenerationType: constants.SEQUENCE}, conv.SpSchema["t1"].ColDefs["c1"].AutoGen)
+			assert.Equal(t, map[string][]string{"t1": {"c1"}}, conv.SpSequences["s1"].ColumnsUsingSeq)
+			assert.Contains(t, conv.SchemaIssues["t1"].ColumnLevelIssues["c1"], internal.SequenceCreated)
+
+			joined := strings.Join(ddl.GetDDL(ddl.Config{Tables: true, SpDialect: tc.dialect}, conv.SpSchema, conv.SpSequences, conv.DatabaseOptions), "\n")
+			assert.Contains(t, joined, tc.seqDDL)
+			assert.Contains(t, joined, tc.colDDL)
+		})
+	}
+}
+
+// A column whose sequence is not found keeps no default and is reported
+// (AutoIncrement issue) instead of losing the default silently.
+func TestToSpannerDDL_SequenceNotFound(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SrcSchema = map[string]schema.Table{
+		"t1": {
+			Name:   "items",
+			Id:     "t1",
+			ColIds: []string{"c1"},
+			ColDefs: map[string]schema.Column{
+				"c1": {Name: "id", Id: "c1", Type: schema.Type{Name: "int"}, NotNull: true, AutoGen: ddl.AutoGenCol{Name: "missing_seq", GenerationType: constants.SEQUENCE}},
+			},
+			PrimaryKeys: []schema.Key{{ColId: "c1"}},
+		},
+	}
+	schemaToSpanner := common.SchemaToSpannerImpl{DdlV: &expressions_api.MockDDLVerifier{}}
+	assert.Nil(t, schemaToSpanner.SchemaToSpannerDDL(conv, ToDdlImpl{}, internal.AdditionalSchemaAttributes{}))
+
+	assert.Equal(t, ddl.AutoGenCol{}, conv.SpSchema["t1"].ColDefs["c1"].AutoGen)
+	assert.Contains(t, conv.SchemaIssues["t1"].ColumnLevelIssues["c1"], internal.AutoIncrement)
+	assert.NotContains(t, conv.SchemaIssues["t1"].ColumnLevelIssues["c1"], internal.SequenceCreated)
+}
+
+// Full conversion: sequences with the same name in two schemas become two
+// Spanner sequences, and a sequence named like a table gets a "_seq" suffix
+// while the table keeps its name.
+func TestToSpannerDDL_SequenceNames(t *testing.T) {
+	for _, tc := range []struct {
+		dialect string
+		want    []string
+	}{
+		{constants.DIALECT_GOOGLESQL, []string{
+			"CREATE SEQUENCE order_seq OPTIONS (sequence_kind='bit_reversed_positive')",
+			"CREATE SEQUENCE sales_order_seq OPTIONS (sequence_kind='bit_reversed_positive')",
+			"CREATE SEQUENCE items_seq OPTIONS (sequence_kind='bit_reversed_positive')",
+			"CREATE TABLE orders (\n\tid INT64 NOT NULL  DEFAULT (GET_NEXT_SEQUENCE_VALUE(SEQUENCE order_seq)),",
+			"CREATE TABLE invoices (\n\tid INT64 NOT NULL  DEFAULT (GET_NEXT_SEQUENCE_VALUE(SEQUENCE sales_order_seq)),",
+			"CREATE TABLE items (\n\tid INT64 NOT NULL  DEFAULT (GET_NEXT_SEQUENCE_VALUE(SEQUENCE items_seq)),",
+			"CREATE TABLE amounts (\n\tid INT64 NOT NULL  DEFAULT (GET_NEXT_SEQUENCE_VALUE(SEQUENCE order_seq)),",
+		}},
+		{constants.DIALECT_POSTGRESQL, []string{
+			"CREATE SEQUENCE order_seq BIT_REVERSED_POSITIVE",
+			"CREATE SEQUENCE sales_order_seq BIT_REVERSED_POSITIVE",
+			"CREATE SEQUENCE items_seq BIT_REVERSED_POSITIVE",
+			"CREATE TABLE orders (\n\tid INT8 NOT NULL  DEFAULT NEXTVAL('order_seq'),",
+			"CREATE TABLE invoices (\n\tid INT8 NOT NULL  DEFAULT NEXTVAL('sales_order_seq'),",
+			"CREATE TABLE items (\n\tid INT8 NOT NULL  DEFAULT NEXTVAL('items_seq'),",
+			"CREATE TABLE amounts (\n\tid INT8 NOT NULL  DEFAULT NEXTVAL('order_seq'),",
+		}},
+	} {
+		t.Run(tc.dialect, func(t *testing.T) {
+			intCol := []driver.Value{"id", "int", "NO", "(NEXT VALUE FOR order_seq)", nil, 10, 0, 0}
+			ms := columnMocks("dbo", "orders", [][]driver.Value{intCol, {"v", "int", "YES", nil, nil, 10, 0, 0}})
+			ms = append(ms, sequenceMocks(
+				[][]driver.Value{{"sales", "order_seq"}, {"dbo", "order_seq"}, {"dbo", "items"}},
+				[][]driver.Value{{"orders"}, {"invoices"}, {"items"}, {"amounts"}})...)
+			ms = append(ms, columnMocks("sales", "invoices", [][]driver.Value{intCol, {"v", "int", "YES", nil, nil, 10, 0, 0}})...)
+			ms = append(ms, columnMocks("dbo", "items", [][]driver.Value{{"id", "int", "NO", "(NEXT VALUE FOR [dbo].[items])", nil, 10, 0, 0}, {"v", "int", "YES", nil, nil, 10, 0, 0}})...)
+			ms = append(ms, columnMocks("dbo", "amounts", [][]driver.Value{{"id", "decimal", "NO", "(NEXT VALUE FOR [dbo].[order_seq])", nil, 18, 0, 0}, {"v", "int", "YES", nil, nil, 10, 0, 0}})...)
+			isi := InfoSchemaImpl{"testdb", mkMockDB(t, ms)}
+
+			conv := internal.MakeConv()
+			conv.SpDialect = tc.dialect
+			for i, tbl := range []common.SchemaAndName{{Schema: "dbo", Name: "orders"}, {Schema: "sales", Name: "invoices"}, {Schema: "dbo", Name: "items"}, {Schema: "dbo", Name: "amounts"}} {
+				colDefs, colIds, err := isi.GetColumns(conv, tbl, nil, nil)
+				assert.NoError(t, err)
+				id := fmt.Sprintf("t%d", i)
+				conv.SrcSchema[id] = schema.Table{Name: isi.GetTableName(tbl.Schema, tbl.Name), Schema: tbl.Schema, Id: id, ColIds: colIds, ColDefs: colDefs, PrimaryKeys: []schema.Key{{ColId: colIds[0]}}}
+			}
+			schemaToSpanner := common.SchemaToSpannerImpl{DdlV: &expressions_api.MockDDLVerifier{}}
+			assert.Nil(t, schemaToSpanner.SchemaToSpannerDDL(conv, ToDdlImpl{}, internal.AdditionalSchemaAttributes{}))
+
+			assert.Equal(t, 3, len(conv.SpSequences))
+			for _, name := range []string{"order_seq", "sales_order_seq", "items_seq"} {
+				assert.True(t, conv.UsedNames[name], name)
+			}
+			joined := strings.Join(ddl.GetDDL(ddl.Config{Tables: true, SpDialect: tc.dialect}, conv.SpSchema, conv.SpSequences, conv.DatabaseOptions), "\n")
+			for _, want := range tc.want {
+				assert.Contains(t, joined, want)
+			}
+		})
 	}
 }
