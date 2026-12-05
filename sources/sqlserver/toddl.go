@@ -16,7 +16,9 @@
 package sqlserver
 
 import (
+	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
@@ -61,6 +63,26 @@ func (tdi ToDdlImpl) GetColumnAutoGen(conv *internal.Conv, autoGenCol ddl.AutoGe
 			GenerationType:  constants.IDENTITY,
 			IdentityOptions: conv.DefaultIdentityOptions,
 		}, nil
+	case constants.SEQUENCE:
+		// A default drawn from a source sequence uses the Spanner sequence
+		// created for it (see registerSequence). The column is recorded on the
+		// sequence, as the web UI does when a column is set to use a sequence.
+		for id, seq := range conv.SpSequences {
+			if seq.Name != autoGenCol.Name {
+				continue
+			}
+			if seq.ColumnsUsingSeq == nil {
+				seq.ColumnsUsingSeq = map[string][]string{}
+			}
+			if !slices.Contains(seq.ColumnsUsingSeq[tableId], colId) {
+				seq.ColumnsUsingSeq[tableId] = append(seq.ColumnsUsingSeq[tableId], colId)
+			}
+			conv.SpSequences[id] = seq
+			return &ddl.AutoGenCol{Name: autoGenCol.Name, GenerationType: constants.SEQUENCE}, nil
+		}
+		// A non-nil value makes the common code report the column
+		// (AutoIncrement issue) instead of dropping the default silently.
+		return &ddl.AutoGenCol{}, fmt.Errorf("sequence %s not found", autoGenCol.Name)
 	default:
 		return nil, nil
 	}
