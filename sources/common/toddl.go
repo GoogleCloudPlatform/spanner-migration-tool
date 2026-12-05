@@ -589,6 +589,12 @@ func addIdentityPrimaryKey(conv *internal.Conv, srcTable schema.Table, spTableNa
 }
 
 func (ss *SchemaToSpannerImpl) SchemaToSpannerSequenceHelper(conv *internal.Conv, srcSequence ddl.Sequence) error {
+	// Sequences are converted before tables: reserve the name so that a table,
+	// index or foreign key converted later does not take it.
+	if conv.UsedNames == nil {
+		conv.UsedNames = make(map[string]bool)
+	}
+	conv.UsedNames[strings.ToLower(srcSequence.Name)] = true
 	switch srcSequence.SequenceKind {
 	case constants.AUTO_INCREMENT:
 		spSequence := ddl.Sequence{
