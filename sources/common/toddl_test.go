@@ -281,7 +281,7 @@ func Test_cvtIndexes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := cvtIndexes(tt.args.conv, tt.args.tableId, tt.args.srcIndexes, tt.args.spColIds, tt.args.conv.SpSchema[tt.args.tableId].ColDefs, map[string][]internal.SchemaIssue{})
+			got := cvtIndexes(tt.args.conv, tt.args.tableId, tt.args.srcIndexes, tt.args.spColIds, tt.args.conv.SpSchema[tt.args.tableId].ColDefs)
 			if !reflect.DeepEqual(got, tt.ExpectedSpIndexes) {
 				t.Errorf("cvtIndexes() = %v and wants %v", got, tt.ExpectedSpIndexes)
 			}
@@ -1907,7 +1907,7 @@ func TestSchemaToSpannerDDLHelper_ForeignKeyAndCheckConstraintStates(t *testing.
 // the column stays NUMERIC; the report names each skipped index and its NUMERIC
 // key column (#1446, #1486). A NUMERIC key column of a unique index is mapped to
 // varchar, like a NUMERIC primary key, so that the unique index is kept.
-func TestSchemaToSpannerDDLHelper_PGNumericIndexReported(t *testing.T) {
+func TestSchemaToSpannerDDL_PGNumericIndexes(t *testing.T) {
 	srcTable := schema.Table{
 		Name:        "items",
 		Id:          "t1",
@@ -1941,54 +1941,107 @@ func TestSchemaToSpannerDDLHelper_PGNumericIndexReported(t *testing.T) {
 		return names
 	}
 
-	t.Run("PostgreSQL dialect", func(t *testing.T) {
-		conv := internal.MakeConv()
-		conv.SetSchemaMode()
-		conv.SpDialect = constants.DIALECT_POSTGRESQL
-		conv.SrcSchema["t1"] = srcTable
+	// Both the full conversion and the table restore (SrcTableToSpannerDDL)
+	// paths are covered.
+	convert := map[string]func(conv *internal.Conv) error{
+		"SchemaToSpannerDDL": func(conv *internal.Conv) error {
+			ss := SchemaToSpannerImpl{}
+			return ss.SchemaToSpannerDDL(conv, mockToddl, internal.AdditionalSchemaAttributes{})
+		},
+		"SrcTableToSpannerDDL": func(conv *internal.Conv) error {
+			return SrcTableToSpannerDDL(conv, mockToddl, srcTable, nil)
+		},
+	}
 
-		ss := SchemaToSpannerImpl{}
-		assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, srcTable, false))
-		// The non-unique indexes with a NUMERIC key are still skipped, and
-		// their key column stays NUMERIC.
-		assert.Equal(t, ddl.Type{Name: ddl.Numeric}, conv.SpSchema["t1"].ColDefs["c3"].T)
-		assert.Equal(t, []internal.SchemaIssue{internal.NumericIndexNotSupported}, conv.SchemaIssues["t1"].ColumnLevelIssues["c3"])
-		// The key column of the unique index is mapped to varchar, so that the
-		// unique index, and the other index on that column, are kept.
-		assert.Equal(t, ddl.Type{Name: ddl.String, Len: ddl.MaxLength}, conv.SpSchema["t1"].ColDefs["c4"].T)
-		assert.Equal(t, []internal.SchemaIssue{internal.NumericPKNotSupported}, conv.SchemaIssues["t1"].ColumnLevelIssues["c4"])
-		assert.Equal(t, []string{"items_code_uk", "items_name_ix", "items_code_ix"}, indexNames(conv))
+	for name, convertFn := range convert {
+		t.Run("PostgreSQL dialect/"+name, func(t *testing.T) {
+			conv := internal.MakeConv()
+			conv.SetSchemaMode()
+			conv.SpDialect = constants.DIALECT_POSTGRESQL
+			conv.SrcSchema["t1"] = srcTable
 
-		rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.SQLSERVER, "testdb", conv, nil, true, true)
-		if assert.Equal(t, 1, len(rep.TableReports)) && assert.Equal(t, 1, len(rep.TableReports[0].Issues)) {
-			assert.Equal(t, "Warnings", rep.TableReports[0].Issues[0].IssueType)
-			assert.ElementsMatch(t, []reports.Issue{
-				{
-					Category:    "NUMERIC_INDEX_NOT_SUPPORTED",
-					Description: "Table 'items': Column 'amount', type decimal(10,2) is mapped to numeric, so index 'items_amount_ix' and index 'items_name_amount_ix' with this column as a key were not migrated. Spanner PostgreSQL does not support indexes on numeric columns",
-				},
-				{
-					Category:    "NUMERIC_PK_NOT_SUPPORTED",
-					Description: "Table 'items': Column 'code', type decimal(12,0) is mapped to varchar(2621440). Spanner PostgreSQL does not support numeric primary keys / unique indices",
-				},
-			}, rep.TableReports[0].Issues[0].IssueList)
-		}
-		assert.NotEqual(t, "EXCELLENT", rep.TableReports[0].SchemaReport.Rating)
-	})
+			assert.Nil(t, convertFn(conv))
+			// The non-unique indexes with a NUMERIC key are still skipped, and
+			// their key column stays NUMERIC.
+			assert.Equal(t, ddl.Type{Name: ddl.Numeric}, conv.SpSchema["t1"].ColDefs["c3"].T)
+			assert.Equal(t, []internal.SchemaIssue{internal.NumericIndexNotSupported}, conv.SchemaIssues["t1"].ColumnLevelIssues["c3"])
+			// The key column of the unique index is mapped to varchar, so that the
+			// unique index, and the other index on that column, are kept.
+			assert.Equal(t, ddl.Type{Name: ddl.String, Len: ddl.MaxLength}, conv.SpSchema["t1"].ColDefs["c4"].T)
+			assert.Equal(t, []internal.SchemaIssue{internal.NumericPKNotSupported}, conv.SchemaIssues["t1"].ColumnLevelIssues["c4"])
+			assert.Equal(t, []string{"items_code_uk", "items_name_ix", "items_code_ix"}, indexNames(conv))
 
-	t.Run("GoogleSQL dialect", func(t *testing.T) {
-		conv := internal.MakeConv()
-		conv.SetSchemaMode()
-		conv.SrcSchema["t1"] = srcTable
+			rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.SQLSERVER, "testdb", conv, nil, true, true)
+			if assert.Equal(t, 1, len(rep.TableReports)) && assert.Equal(t, 1, len(rep.TableReports[0].Issues)) {
+				assert.Equal(t, "Warnings", rep.TableReports[0].Issues[0].IssueType)
+				assert.ElementsMatch(t, []reports.Issue{
+					{
+						Category:    "NUMERIC_INDEX_NOT_SUPPORTED",
+						Description: "Table 'items': Column 'amount', type decimal(10,2) is mapped to numeric, so index 'items_amount_ix' and index 'items_name_amount_ix' with this column as a key were not migrated. Spanner PostgreSQL does not support indexes on numeric columns",
+					},
+					{
+						Category:    "NUMERIC_PK_NOT_SUPPORTED",
+						Description: "Table 'items': Column 'code', type decimal(12,0) is mapped to varchar(2621440). Spanner PostgreSQL does not support numeric primary keys / unique indices",
+					},
+				}, rep.TableReports[0].Issues[0].IssueList)
+			}
+			assert.NotEqual(t, "EXCELLENT", rep.TableReports[0].SchemaReport.Rating)
+		})
 
-		ss := SchemaToSpannerImpl{}
-		assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, srcTable, false))
-		assert.Equal(t, []string{"items_amount_ix", "items_name_amount_ix", "items_code_uk", "items_name_ix", "items_code_ix"}, indexNames(conv))
-		assert.Equal(t, ddl.Type{Name: ddl.Numeric}, conv.SpSchema["t1"].ColDefs["c4"].T)
+		t.Run("GoogleSQL dialect/"+name, func(t *testing.T) {
+			conv := internal.MakeConv()
+			conv.SetSchemaMode()
+			conv.SrcSchema["t1"] = srcTable
 
-		rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.SQLSERVER, "testdb", conv, nil, true, true)
-		if assert.Equal(t, 1, len(rep.TableReports)) {
-			assert.Empty(t, rep.TableReports[0].Issues)
-		}
-	})
+			assert.Nil(t, convertFn(conv))
+			assert.Equal(t, []string{"items_amount_ix", "items_name_amount_ix", "items_code_uk", "items_name_ix", "items_code_ix"}, indexNames(conv))
+			assert.Equal(t, ddl.Type{Name: ddl.Numeric}, conv.SpSchema["t1"].ColDefs["c4"].T)
+
+			rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.SQLSERVER, "testdb", conv, nil, true, true)
+			if assert.Equal(t, 1, len(rep.TableReports)) {
+				assert.Empty(t, rep.TableReports[0].Issues)
+			}
+		})
+	}
+}
+
+// addPGNumericIndexIssues looks at the final schema: a NUMERIC column gets
+// NumericIndexNotSupported only for indexes that are still skipped because of
+// it, not for an index that is in the Spanner schema (e.g. restored after the
+// column type changed) or one missing because another key column is gone.
+func TestAddPGNumericIndexIssues(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SpDialect = constants.DIALECT_POSTGRESQL
+	conv.SrcSchema["t1"] = schema.Table{
+		Name: "items",
+		Id:   "t1",
+		Indexes: []schema.Index{
+			{Id: "i1", Name: "amount_ix", Keys: []schema.Key{{ColId: "c1"}}},
+			{Id: "i2", Name: "code_ix", Keys: []schema.Key{{ColId: "c2"}}},
+			{Id: "i3", Name: "price_gone_ix", Keys: []schema.Key{{ColId: "c3"}, {ColId: "c4"}}},
+		},
+	}
+	conv.SpSchema["t1"] = ddl.CreateTable{
+		Name:   "items",
+		Id:     "t1",
+		ColIds: []string{"c1", "c2", "c3"},
+		ColDefs: map[string]ddl.ColumnDef{
+			"c1": {Name: "amount", Id: "c1", T: ddl.Type{Name: ddl.Numeric}},
+			// No longer NUMERIC, and its index is in the Spanner schema.
+			"c2": {Name: "code", Id: "c2", T: ddl.Type{Name: ddl.Int64}},
+			"c3": {Name: "price", Id: "c3", T: ddl.Type{Name: ddl.Numeric}},
+		},
+		Indexes: []ddl.CreateIndex{{Id: "i2", Name: "code_ix", TableId: "t1", Keys: []ddl.IndexKey{{ColId: "c2"}}}},
+	}
+
+	addPGNumericIndexIssues(conv, []string{"t1"})
+	addPGNumericIndexIssues(conv, []string{"t1"})
+	assert.Equal(t, map[string][]internal.SchemaIssue{
+		"c1": {internal.NumericIndexNotSupported},
+	}, conv.SchemaIssues["t1"].ColumnLevelIssues)
+
+	conv.SpDialect = constants.DIALECT_GOOGLESQL
+	conv.SchemaIssues = map[string]internal.TableIssues{}
+	addPGNumericIndexIssues(conv, []string{"t1"})
+	assert.Empty(t, conv.SchemaIssues["t1"].ColumnLevelIssues)
 }
