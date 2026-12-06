@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/schema"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/spanner/ddl"
@@ -151,4 +152,59 @@ func TestBatchedIssuesCapColumnList(t *testing.T) {
 	}
 	expected := []string{"Table 'events': Some columns will consume more storage in Spanner: columns 'c00', 'c01', 'c02', 'c03', 'c04', 'c05', 'c06', 'c07', 'c08', 'c09' and 2 more of type int are mapped to int64"}
 	assert.Equal(t, expected, batchedIssueDescriptions(cols))
+}
+
+// skippedIndexesWithKey names only the indexes that were skipped because the
+// given key column is NUMERIC on a PostgreSQL-dialect database, not indexes
+// missing from the Spanner schema for another reason.
+func TestSkippedIndexesWithKey(t *testing.T) {
+	makeConv := func(dialect string, amountType ddl.Type) *internal.Conv {
+		conv := internal.MakeConv()
+		conv.SpDialect = dialect
+		conv.SrcSchema["t1"] = schema.Table{
+			Name:   "items",
+			Id:     "t1",
+			ColIds: []string{"c1", "c2", "c3"},
+			ColDefs: map[string]schema.Column{
+				"c1": {Name: "id", Id: "c1", Type: schema.Type{Name: "int"}},
+				"c2": {Name: "amount", Id: "c2", Type: schema.Type{Name: "decimal"}},
+				"c3": {Name: "dropped", Id: "c3", Type: schema.Type{Name: "int"}},
+			},
+			Indexes: []schema.Index{
+				// Skipped because amount is NUMERIC.
+				{Id: "i1", Name: "amount_ix", Keys: []schema.Key{{ColId: "c2"}}},
+				{Id: "i2", Name: "id_amount_uk", Unique: true, Keys: []schema.Key{{ColId: "c1"}, {ColId: "c2"}}},
+				// Missing because its other key column was dropped.
+				{Id: "i3", Name: "amount_dropped_ix", Keys: []schema.Key{{ColId: "c2"}, {ColId: "c3"}}},
+				// Migrated.
+				{Id: "i4", Name: "id_ix", Keys: []schema.Key{{ColId: "c1"}}},
+				// Missing, without amount as a key.
+				{Id: "i5", Name: "id_dropped_ix", Keys: []schema.Key{{ColId: "c1"}, {ColId: "c3"}}},
+			},
+		}
+		conv.SpSchema["t1"] = ddl.CreateTable{
+			Name:   "items",
+			Id:     "t1",
+			ColIds: []string{"c1", "c2"},
+			ColDefs: map[string]ddl.ColumnDef{
+				"c1": {Name: "id", Id: "c1", T: ddl.Type{Name: ddl.Int64}},
+				"c2": {Name: "amount", Id: "c2", T: amountType},
+			},
+			Indexes: []ddl.CreateIndex{{Id: "i4", Name: "id_ix", TableId: "t1", Keys: []ddl.IndexKey{{ColId: "c1"}}}},
+		}
+		return conv
+	}
+
+	conv := makeConv(constants.DIALECT_POSTGRESQL, ddl.Type{Name: ddl.Numeric})
+	assert.Equal(t, []string{"index 'amount_ix'", "unique index 'id_amount_uk'"}, skippedIndexesWithKey(conv, "t1", "c2"))
+	// id is not NUMERIC, so no index is attributed to it.
+	assert.Empty(t, skippedIndexesWithKey(conv, "t1", "c1"))
+
+	// The column is no longer NUMERIC, e.g. its type was changed later.
+	conv = makeConv(constants.DIALECT_POSTGRESQL, ddl.Type{Name: ddl.String, Len: ddl.MaxLength})
+	assert.Empty(t, skippedIndexesWithKey(conv, "t1", "c2"))
+
+	// Indexes on NUMERIC columns are supported in the GoogleSQL dialect.
+	conv = makeConv(constants.DIALECT_GOOGLESQL, ddl.Type{Name: ddl.Numeric})
+	assert.Empty(t, skippedIndexesWithKey(conv, "t1", "c2"))
 }

@@ -810,11 +810,20 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 }
 
 // skippedIndexesWithKey describes the source indexes of table tableId that
-// have column colId as a key column and are not in the Spanner schema, e.g.
-// "index 'a'" or "unique index 'b'".
+// were not migrated because their key column colId is NUMERIC on a
+// PostgreSQL-dialect database, e.g. "index 'a'" or "unique index 'b'".
+// Indexes that are missing from the Spanner schema for other reasons, e.g.
+// because another of their key columns was dropped, are not included.
 func skippedIndexesWithKey(conv *internal.Conv, tableId, colId string) []string {
+	spTable := conv.SpSchema[tableId]
+	if conv.SpDialect != constants.DIALECT_POSTGRESQL {
+		return nil
+	}
+	if col, ok := spTable.ColDefs[colId]; !ok || col.T.Name != ddl.Numeric || col.T.IsArray {
+		return nil
+	}
 	migrated := make(map[string]bool)
-	for _, spIdx := range conv.SpSchema[tableId].Indexes {
+	for _, spIdx := range spTable.Indexes {
 		migrated[spIdx.Id] = true
 	}
 	var indexes []string
@@ -822,17 +831,23 @@ func skippedIndexesWithKey(conv *internal.Conv, tableId, colId string) []string 
 		if migrated[srcIdx.Id] {
 			continue
 		}
+		hasKey, allKeysMigrated := false, true
 		for _, k := range srcIdx.Keys {
-			if k.ColId != colId {
-				continue
+			if k.ColId == colId {
+				hasKey = true
 			}
-			kind := "index"
-			if srcIdx.Unique {
-				kind = "unique index"
+			if _, ok := spTable.ColDefs[k.ColId]; !ok {
+				allKeysMigrated = false
 			}
-			indexes = append(indexes, fmt.Sprintf("%s '%s'", kind, srcIdx.Name))
-			break
 		}
+		if !hasKey || !allKeysMigrated {
+			continue
+		}
+		kind := "index"
+		if srcIdx.Unique {
+			kind = "unique index"
+		}
+		indexes = append(indexes, fmt.Sprintf("%s '%s'", kind, srcIdx.Name))
 	}
 	return indexes
 }

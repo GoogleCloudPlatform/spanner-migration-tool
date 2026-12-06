@@ -412,6 +412,13 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDLHelper(conv *internal.Conv, tod
 
 		isPk := IsPrimaryKey(srcColId, srcTable)
 		ty, issues := toddl.ToSpannerType(conv, "", srcCol.Type, isPk)
+		// Spanner PostgreSQL does not support indexes on NUMERIC columns. Like a
+		// NUMERIC primary key column (see ToPGDialectType), a NUMERIC key column
+		// of a unique index is mapped to varchar so that the unique index is kept.
+		if conv.SpDialect == constants.DIALECT_POSTGRESQL && ty.Name == ddl.Numeric && !ty.IsArray && isUniqueIndexKey(srcColId, srcTable) {
+			ty = ddl.Type{Name: ddl.String, Len: ddl.MaxLength}
+			issues = append(issues, internal.NumericPKNotSupported)
+		}
 
 		// TODO(hengfeng): add issues for all elements of srcCol.Ignored.
 		if srcCol.Ignored.ForeignKey {
@@ -735,6 +742,22 @@ func cvtIndexes(conv *internal.Conv, tableId string, srcIndexes []schema.Index, 
 		}
 	}
 	return spIndexes
+}
+
+// isUniqueIndexKey reports whether colId is a key column of a unique index of
+// table.
+func isUniqueIndexKey(colId string, table schema.Table) bool {
+	for _, index := range table.Indexes {
+		if !index.Unique {
+			continue
+		}
+		for _, k := range index.Keys {
+			if k.ColId == colId {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // pgNumericIndexKeys returns the key columns of srcIndex that are NUMERIC on a
