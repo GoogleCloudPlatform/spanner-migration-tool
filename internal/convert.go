@@ -65,6 +65,7 @@ type Conv struct {
 	NonPublicTables        []string                `json:",omitempty"` // Non-public schema tables skipped during migration.
 	NonPublicRefs          map[string][]string     `json:",omitempty"` // Source table name -> non-public schema tables it referenced.
 	DroppedDependents      map[string][]DroppedDependent `json:",omitempty"` // Table id -> indexes and foreign keys dropped because a column they used was deleted.
+	TruncatedPrimaryKeys   map[string][]string           `json:",omitempty"` // Table id -> ids of the columns removed from its primary key to fit Spanner's key column limit.
 }
 
 // DroppedDependentKind is the kind of object recorded in DroppedDependent.
@@ -194,7 +195,7 @@ const (
 	NameCollision
 	UniqueIndexPrimaryKeyNullable
 	DependentObjectDropped
-	PrimaryKeyLimitExceeded
+	PrimaryKeyTruncated
 )
 
 const (
