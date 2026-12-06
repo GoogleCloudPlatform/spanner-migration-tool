@@ -93,7 +93,7 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDL(conv *internal.Conv, toddl ToD
 		srcTable := conv.SrcSchema[tableId]
 		ss.SchemaToSpannerDDLHelper(conv, toddl, srcTable, false)
 	}
-	alignForeignKeyColumnTypes(conv, tableIds)
+	alignForeignKeyColumnTypes(conv, toddl, tableIds, "")
 
 	conv.AddPrimaryKeys()
 	if attributes.IsSharded {
@@ -128,103 +128,6 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDL(conv *internal.Conv, toddl ToD
 
 	internal.ResolveRefs(conv)
 	return nil
-}
-
-// alignForeignKeyColumnTypes makes foreign keys acceptable to Spanner, which
-// requires the referencing and referenced columns to have the same type, when
-// type mapping gave them different types (e.g. Oracle NUMBER(18) is mapped to
-// INT64 and NUMBER(19) to NUMERIC). An INT64 or NUMERIC referencing column gets
-// the type of the column it references if that is INT64, NUMERIC (except in the
-// PostgreSQL dialect, which does not support NUMERIC in foreign keys) or the
-// STRING a numeric primary key is mapped to in the PostgreSQL dialect. The
-// values of a referencing column are values of the referenced column, so they
-// fit its type. Passes repeat so that a change also reaches the columns that
-// reference the changed column. Foreign keys that Spanner would still reject
-// are left as they are and reported.
-func alignForeignKeyColumnTypes(conv *internal.Conv, tableIds []string) {
-	type colKey struct{ tableId, colId string }
-	originalTypes := make(map[colKey]ddl.Type)
-	// forEachPair calls f for each column of each foreign key, with the column
-	// it references.
-	forEachPair := func(f func(tableId, colId string, col, referCol ddl.ColumnDef, referTableId string)) {
-		for _, tableId := range tableIds {
-			spTable, ok := conv.SpSchema[tableId]
-			if !ok {
-				continue
-			}
-			for _, fk := range spTable.ForeignKeys {
-				referTable, ok := conv.SpSchema[fk.ReferTableId]
-				if !ok || len(fk.ColIds) != len(fk.ReferColumnIds) {
-					continue
-				}
-				for i, colId := range fk.ColIds {
-					col, ok1 := spTable.ColDefs[colId]
-					referCol, ok2 := referTable.ColDefs[fk.ReferColumnIds[i]]
-					if ok1 && ok2 {
-						f(tableId, colId, col, referCol, fk.ReferTableId)
-					}
-				}
-			}
-		}
-	}
-	// A chain of n foreign keys takes at most n passes. The limit stops a column
-	// referencing columns of different types from changing back and forth.
-	pairs := 0
-	forEachPair(func(string, string, ddl.ColumnDef, ddl.ColumnDef, string) { pairs++ })
-	for pass, changed := 0, true; changed && pass <= pairs; pass++ {
-		changed = false
-		forEachPair(func(tableId, colId string, col, referCol ddl.ColumnDef, referTableId string) {
-			if internal.ForeignKeyTypesMatch(conv.SpDialect, col.T, referCol.T) || !canAlignForeignKeyType(conv, col.T, referCol.T, referTableId, referCol.Id) {
-				return
-			}
-			if _, ok := originalTypes[colKey{tableId, colId}]; !ok {
-				originalTypes[colKey{tableId, colId}] = col.T
-			}
-			col.T = referCol.T
-			conv.SpSchema[tableId].ColDefs[colId] = col
-			changed = true
-		})
-	}
-	for key, ty := range originalTypes {
-		if conv.SpSchema[key.tableId].ColDefs[key.colId].T != ty {
-			addColumnIssue(conv, key.tableId, key.colId, internal.ForeignKeyTypeAligned)
-		}
-	}
-	forEachPair(func(tableId, colId string, col, referCol ddl.ColumnDef, referTableId string) {
-		if !internal.ForeignKeyTypesMatch(conv.SpDialect, col.T, referCol.T) {
-			addColumnIssue(conv, tableId, colId, internal.ForeignKeyTypeMismatch)
-		}
-	})
-}
-
-// canAlignForeignKeyType reports whether a foreign key column of type child
-// can take the type parent of the column it references (see
-// alignForeignKeyColumnTypes).
-func canAlignForeignKeyType(conv *internal.Conv, child, parent ddl.Type, parentTableId, parentColId string) bool {
-	if child.IsArray || parent.IsArray || (child.Name != ddl.Int64 && child.Name != ddl.Numeric) {
-		return false
-	}
-	switch parent.Name {
-	case ddl.Int64:
-		return true
-	case ddl.Numeric:
-		return conv.SpDialect != constants.DIALECT_POSTGRESQL
-	case ddl.String:
-		return findSchemaIssue(conv.SchemaIssues[parentTableId].ColumnLevelIssues[parentColId], internal.NumericPKNotSupported) != -1
-	}
-	return false
-}
-
-// addColumnIssue adds issue to the column's issues, unless it is already there.
-func addColumnIssue(conv *internal.Conv, tableId, colId string, issue internal.SchemaIssue) {
-	tableIssues := conv.SchemaIssues[tableId]
-	if tableIssues.ColumnLevelIssues == nil {
-		tableIssues.ColumnLevelIssues = make(map[string][]internal.SchemaIssue)
-	}
-	if findSchemaIssue(tableIssues.ColumnLevelIssues[colId], issue) == -1 {
-		tableIssues.ColumnLevelIssues[colId] = append(tableIssues.ColumnLevelIssues[colId], issue)
-	}
-	conv.SchemaIssues[tableId] = tableIssues
 }
 
 // Returns list of valid primary key expressions. If multiple primary key within a table has valid expressions,
@@ -845,6 +748,8 @@ func SrcTableToSpannerDDL(conv *internal.Conv, toddl ToDdl, srcTable schema.Tabl
 			conv.SpSchema[tableId] = spTable
 		}
 	}
+
+	alignForeignKeyColumnTypes(conv, toddl, GetSortedTableIdsBySrcName(conv.SrcSchema), srcTable.Id)
 
 	internal.ResolveRefs(conv)
 	return nil

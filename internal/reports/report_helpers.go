@@ -799,7 +799,8 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 
 // foreignKeyTypeIssues describes, for each foreign key on column colId, how
 // the column type was aligned with the referenced column (ForeignKeyTypeAligned)
-// or why Spanner will reject the foreign key (ForeignKeyTypeMismatch).
+// or why the foreign key was dropped (ForeignKeyTypeMismatch): Spanner would
+// reject it, as its columns have different types.
 func foreignKeyTypeIssues(conv *internal.Conv, tableId, colId string, issue internal.SchemaIssue) []Issue {
 	spTypeName := func(col ddl.ColumnDef) string {
 		if conv.SpDialect == constants.DIALECT_POSTGRESQL {
@@ -809,34 +810,56 @@ func foreignKeyTypeIssues(conv *internal.Conv, tableId, colId string, issue inte
 	}
 	table := conv.SpSchema[tableId]
 	col := table.ColDefs[colId]
+	// referencedColumn returns the column that column i of a foreign key
+	// references.
+	referencedColumn := func(referTableId string, referColIds []string, i int) (ddl.CreateTable, ddl.ColumnDef, bool) {
+		if i >= len(referColIds) {
+			return ddl.CreateTable{}, ddl.ColumnDef{}, false
+		}
+		referTable, ok := conv.SpSchema[referTableId]
+		referCol, ok2 := referTable.ColDefs[referColIds[i]]
+		return referTable, referCol, ok && ok2
+	}
 	var l []Issue
-	for _, fk := range table.ForeignKeys {
-		for i, fkColId := range fk.ColIds {
-			if fkColId != colId || i >= len(fk.ReferColumnIds) {
-				continue
-			}
-			referTable, ok := conv.SpSchema[fk.ReferTableId]
-			referCol, ok2 := referTable.ColDefs[fk.ReferColumnIds[i]]
-			if !ok || !ok2 {
-				continue
-			}
-			match := internal.ForeignKeyTypesMatch(conv.SpDialect, col.T, referCol.T)
-			var description string
-			switch {
-			case issue == internal.ForeignKeyTypeAligned && match:
-				description = fmt.Sprintf("Table '%s': Column '%s', type %s is mapped to %s, the type of column '%s' of table '%s' that foreign key '%s' references. Spanner requires the columns of a foreign key to have the same type",
-					table.Name, col.Name, conv.SrcSchema[tableId].ColDefs[colId].Type.Print(), spTypeName(col), referCol.Name, referTable.Name, fk.Name)
-			case issue == internal.ForeignKeyTypeMismatch && !match:
-				reason := "Spanner requires the columns of a foreign key to have the same type, so it will reject this foreign key. Change the column types to match, or drop the foreign key"
-				if conv.SpDialect == constants.DIALECT_POSTGRESQL && col.T.Name == ddl.Numeric && referCol.T.Name == ddl.Numeric {
-					reason = "Spanner PostgreSQL does not support numeric columns in foreign keys, so it will reject this foreign key. Change the column types, or drop the foreign key"
+	if issue == internal.ForeignKeyTypeAligned {
+		for _, fk := range table.ForeignKeys {
+			for i, fkColId := range fk.ColIds {
+				if fkColId != colId {
+					continue
 				}
-				description = fmt.Sprintf("Table '%s': Foreign key '%s' joins column '%s' (%s) to column '%s' (%s) of table '%s'. %s",
-					table.Name, fk.Name, col.Name, spTypeName(col), referCol.Name, spTypeName(referCol), referTable.Name, reason)
-			default:
+				referTable, referCol, ok := referencedColumn(fk.ReferTableId, fk.ReferColumnIds, i)
+				if !ok || !internal.ForeignKeyTypesMatch(conv.SpDialect, col.T, referCol.T) {
+					continue
+				}
+				l = append(l, Issue{Category: IssueDB[issue].Category, Description: fmt.Sprintf("Table '%s': Column '%s', type %s is mapped to %s, the type of column '%s' of table '%s' that foreign key '%s' references. Spanner requires the columns of a foreign key to have the same type",
+					table.Name, col.Name, conv.SrcSchema[tableId].ColDefs[colId].Type.Print(), spTypeName(col), referCol.Name, referTable.Name, fk.Name)})
+			}
+		}
+		return l
+	}
+	// The foreign key was dropped, so it is only in the source schema.
+	migrated := make(map[string]bool)
+	for _, fk := range table.ForeignKeys {
+		migrated[fk.Id] = true
+	}
+	for _, fk := range conv.SrcSchema[tableId].ForeignKeys {
+		if migrated[fk.Id] {
+			continue
+		}
+		for i, fkColId := range fk.ColIds {
+			if fkColId != colId {
 				continue
 			}
-			l = append(l, Issue{Category: IssueDB[issue].Category, Description: description})
+			referTable, referCol, ok := referencedColumn(fk.ReferTableId, fk.ReferColumnIds, i)
+			if !ok || internal.ForeignKeyTypesMatch(conv.SpDialect, col.T, referCol.T) {
+				continue
+			}
+			reason := "Spanner requires the columns of a foreign key to have the same type"
+			if conv.SpDialect == constants.DIALECT_POSTGRESQL && col.T.Name == ddl.Numeric && referCol.T.Name == ddl.Numeric {
+				reason = "Spanner PostgreSQL does not support numeric columns in foreign keys"
+			}
+			l = append(l, Issue{Category: IssueDB[issue].Category, Description: fmt.Sprintf("Table '%s': Foreign key '%s' was not migrated, as it joins column '%s' (%s) to column '%s' (%s) of table '%s'. %s",
+				table.Name, fk.Name, col.Name, spTypeName(col), referCol.Name, spTypeName(referCol), referTable.Name, reason)})
 		}
 	}
 	return l
@@ -1015,7 +1038,7 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",
 		CategoryDescription: "Indexes or foreign keys were dropped because a column they used was deleted"},
 	internal.ForeignKeyTypeAligned:  {Brief: "Spanner requires the columns of a foreign key to have the same type, so this column has the type of the column it references", Severity: warning, Category: "FOREIGN_KEY_TYPE_ALIGNED"},
-	internal.ForeignKeyTypeMismatch: {Brief: "Spanner will reject a foreign key on this column, as the column it references has a different type. Change the column types to match, or drop the foreign key", Severity: warning, Category: "FOREIGN_KEY_TYPE_MISMATCH"},
+	internal.ForeignKeyTypeMismatch: {Brief: "A foreign key on this column was not migrated, as the column it references has a different type", Severity: warning, Category: "FOREIGN_KEY_TYPE_MISMATCH"},
 }
 
 type Severity int
