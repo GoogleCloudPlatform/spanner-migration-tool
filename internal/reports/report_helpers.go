@@ -438,6 +438,12 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 						Description: fmt.Sprintf("%s, Index '%s' is mapped to '%s' for table '%s'", IssueDB[internal.IllegalName].Brief, srcIdx.Name, spIdx.Name, conv.SpSchema[tableId].Name),
 					}
 					l = append(l, toAppend)
+				} else if internal.IsReservedIndexName(srcIdx.Name) && srcIdx.Name != spIdx.Name {
+					toAppend := Issue{
+						Category:    IssueDB[internal.ReservedIndexName].Category,
+						Description: fmt.Sprintf("%s, Index '%s' is mapped to '%s' for table '%s'", IssueDB[internal.ReservedIndexName].Brief, srcIdx.Name, spIdx.Name, conv.SpSchema[tableId].Name),
+					}
+					l = append(l, toAppend)
 				} else if !isChanged && srcIdx.Name != spIdx.Name {
 					if clashKind, clashName, ok := findGlobalNameCollision(conv, srcIdx.Name, spIdx.Name); ok {
 						l = append(l, nameCollisionIssue("Index", srcIdx.Name, spIdx.Name, conv.SpSchema[tableId].Name, clashKind, clashName))
@@ -967,6 +973,7 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",
 		CategoryDescription: "Indexes or foreign keys were dropped because a column they used was deleted"},
+	internal.ReservedIndexName: {Brief: "Spanner reserves the index name PRIMARY_KEY for the primary key of every table", Severity: warning, Category: "RESERVED_INDEX_NAME"},
 }
 
 type Severity int
