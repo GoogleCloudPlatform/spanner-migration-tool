@@ -467,7 +467,12 @@ func TestToSpannerTypeWarnings(t *testing.T) {
 		{"DATE", typ("DATE"), "", ddl.Type{Name: ddl.Timestamp}, noTz},
 		{"TIMESTAMP(6)", typ("TIMESTAMP(6)"), "", ddl.Type{Name: ddl.Timestamp}, noTz},
 		{"TIMESTAMP(0)", typ("TIMESTAMP(0)"), "", ddl.Type{Name: ddl.Timestamp}, noTz},
-		{"TIMESTAMP(6) WITH TIME ZONE", typ("TIMESTAMP(6) WITH TIME ZONE"), "", ddl.Type{Name: ddl.Timestamp}, nil},
+		// #1489: TIMESTAMP WITH TIME ZONE stores an offset or region with each
+		// value, which Spanner TIMESTAMP does not keep. WITH LOCAL TIME ZONE
+		// normalizes values to the database time zone and stores no offset.
+		{"TIMESTAMP(6) WITH TIME ZONE", typ("TIMESTAMP(6) WITH TIME ZONE"), "", ddl.Type{Name: ddl.Timestamp}, []internal.SchemaIssue{internal.TimestampOffsetDropped}},
+		{"TIMESTAMP WITH TIME ZONE", typ("TIMESTAMP WITH TIME ZONE"), "", ddl.Type{Name: ddl.Timestamp}, []internal.SchemaIssue{internal.TimestampOffsetDropped}},
+		{"TIMESTAMP(6) WITH TIME ZONE -> STRING", typ("TIMESTAMP(6) WITH TIME ZONE"), ddl.String, ddl.Type{Name: ddl.String, Len: ddl.MaxLength}, widened},
 		{"TIMESTAMP(6) WITH LOCAL TIME ZONE", typ("TIMESTAMP(6) WITH LOCAL TIME ZONE"), "", ddl.Type{Name: ddl.Timestamp}, nil},
 		{"DATE -> DATE", typ("DATE"), ddl.Date, ddl.Type{Name: ddl.Date}, widened},
 		{"TIMESTAMP(6) -> STRING", typ("TIMESTAMP(6)"), ddl.String, ddl.Type{Name: ddl.String, Len: ddl.MaxLength}, widened},
