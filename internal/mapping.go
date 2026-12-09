@@ -21,6 +21,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/logger"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/schema"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/spanner/ddl"
 )
 
@@ -297,6 +298,47 @@ func ForeignKeyTypesMatch(spDialect string, child, parent ddl.Type) bool {
 		return false
 	}
 	return spDialect != constants.DIALECT_POSTGRESQL || child.Name != ddl.Numeric
+}
+
+// ForeignKeysWithTypeMismatch returns the source foreign keys of a table that
+// are not in the Spanner schema while their tables and columns are, and whose
+// column types Spanner does not accept (see ForeignKeyTypesMatch): they were
+// not migrated because of their types.
+func ForeignKeysWithTypeMismatch(conv *Conv, tableId string) []schema.ForeignKey {
+	spTable, ok := conv.SpSchema[tableId]
+	if !ok {
+		return nil
+	}
+	migrated := make(map[string]bool)
+	for _, fk := range spTable.ForeignKeys {
+		migrated[fk.Id] = true
+	}
+	var fks []schema.ForeignKey
+	for _, srcFk := range conv.SrcSchema[tableId].ForeignKeys {
+		if migrated[srcFk.Id] || len(srcFk.ColIds) == 0 || len(srcFk.ColIds) != len(srcFk.ReferColumnIds) {
+			continue
+		}
+		referTable, ok := conv.SpSchema[srcFk.ReferTableId]
+		if !ok {
+			continue
+		}
+		complete, mismatch := true, false
+		for i, colId := range srcFk.ColIds {
+			child, ok1 := spTable.ColDefs[colId]
+			parent, ok2 := referTable.ColDefs[srcFk.ReferColumnIds[i]]
+			if !ok1 || !ok2 {
+				complete = false
+				break
+			}
+			if !ForeignKeyTypesMatch(conv.SpDialect, child.T, parent.T) {
+				mismatch = true
+			}
+		}
+		if complete && mismatch {
+			fks = append(fks, srcFk)
+		}
+	}
+	return fks
 }
 
 // resolveFks returns resolved version of fks.
