@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/schema"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/spanner/ddl"
 )
@@ -154,6 +155,68 @@ func GetSrcIndexFromId(indexes []schema.Index, indexId string) (schema.Index, er
 		}
 	}
 	return schema.Index{}, fmt.Errorf("index not found")
+}
+
+// PGNumericSkippedIndexes returns the source indexes of table tableId that are
+// not in the Spanner schema because one of their key columns is NUMERIC on a
+// PostgreSQL-dialect database, which does not support indexes on NUMERIC
+// columns. Indexes that are missing for other reasons are not included:
+// disabled source indexes (DisabledIndexes), the unique index promoted to the
+// primary key (UniquePKey), and indexes with a key column that is not in the
+// Spanner schema.
+func PGNumericSkippedIndexes(conv *Conv, tableId string) []schema.Index {
+	if conv.SpDialect != constants.DIALECT_POSTGRESQL {
+		return nil
+	}
+	spTable, ok := conv.SpSchema[tableId]
+	if !ok {
+		return nil
+	}
+	srcTable := conv.SrcSchema[tableId]
+	migrated := make(map[string]bool)
+	for _, spIndex := range spTable.Indexes {
+		migrated[spIndex.Id] = true
+	}
+	disabled := make(map[string]bool)
+	for _, name := range srcTable.DisabledIndexes {
+		disabled[name] = true
+	}
+	var skipped []schema.Index
+	for _, srcIndex := range srcTable.Indexes {
+		if migrated[srcIndex.Id] || disabled[srcIndex.Name] || isUniquePKeyIndex(conv, tableId, srcIndex) {
+			continue
+		}
+		hasNumericKey, allKeysMigrated := false, true
+		for _, k := range srcIndex.Keys {
+			col, ok := spTable.ColDefs[k.ColId]
+			if !ok {
+				allKeysMigrated = false
+				break
+			}
+			if col.T.Name == ddl.Numeric && !col.T.IsArray {
+				hasNumericKey = true
+			}
+		}
+		if hasNumericKey && allKeysMigrated {
+			skipped = append(skipped, srcIndex)
+		}
+	}
+	return skipped
+}
+
+// isUniquePKeyIndex reports whether index is the unique index of table tableId
+// that AddPrimaryKeys promoted to its primary key.
+func isUniquePKeyIndex(conv *Conv, tableId string, index schema.Index) bool {
+	pkColIds := conv.UniquePKey[tableId]
+	if !index.Unique || len(pkColIds) == 0 || len(pkColIds) != len(index.Keys) {
+		return false
+	}
+	for i, k := range index.Keys {
+		if k.ColId != pkColIds[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func GetSrcCheckConstraintFromId(checkConstraints []schema.CheckConstraint, checkConstraintId, exprId string) (schema.CheckConstraint, error) {

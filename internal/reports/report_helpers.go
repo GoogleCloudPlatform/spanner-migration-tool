@@ -295,6 +295,7 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 
 		if p.severity == warning {
 			l = append(l, buildDroppedDependentIssues(conv, tableId)...)
+			l = append(l, buildPGNumericIndexIssues(conv, tableId, tableLevelIssues)...)
 		}
 
 		// added if condition to add table level Errors
@@ -762,20 +763,6 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 					}
 					l = append(l, toAppend)
 
-				case internal.NumericIndexNotSupported:
-					description := fmt.Sprintf("Table '%s': Column '%s', type %s is mapped to %s. %s", conv.SpSchema[tableId].Name, spColName, srcColType, spColType, IssueDB[i].Brief)
-					if indexes := skippedIndexesWithKey(conv, tableId, colId); len(indexes) > 0 {
-						verb := "was"
-						if len(indexes) > 1 {
-							verb = "were"
-						}
-						description = fmt.Sprintf("Table '%s': Column '%s', type %s is mapped to %s, so %s with this column as a key %s not migrated. %s", conv.SpSchema[tableId].Name, spColName, srcColType, spColType, joinWithAnd(indexes), verb, IssueDB[i].Brief)
-					}
-					toAppend := Issue{
-						Category:    IssueDB[i].Category,
-						Description: description,
-					}
-					l = append(l, toAppend)
 				case internal.DefaultValueError:
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
@@ -809,47 +796,37 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 	return body
 }
 
-// skippedIndexesWithKey describes the source indexes of table tableId that
-// were not migrated because their key column colId is NUMERIC on a
-// PostgreSQL-dialect database, e.g. "index 'a'" or "unique index 'b'".
-// Indexes that are missing from the Spanner schema for other reasons, e.g.
-// because another of their key columns was dropped, are not included.
-func skippedIndexesWithKey(conv *internal.Conv, tableId, colId string) []string {
+// buildPGNumericIndexIssues renders one warning per source index of the table
+// that was skipped because of a NUMERIC key column on a PostgreSQL-dialect
+// database, naming all its key columns. It renders nothing unless the table has
+// the NumericIndexNotSupported issue, and skips indexes that are missing for
+// other reasons (see internal.PGNumericSkippedIndexes).
+func buildPGNumericIndexIssues(conv *internal.Conv, tableId string, tableLevelIssues []internal.SchemaIssue) []Issue {
+	if !slices.Contains(tableLevelIssues, internal.NumericIndexNotSupported) {
+		return nil
+	}
+	issue := internal.NumericIndexNotSupported
 	spTable := conv.SpSchema[tableId]
-	if conv.SpDialect != constants.DIALECT_POSTGRESQL {
-		return nil
-	}
-	if col, ok := spTable.ColDefs[colId]; !ok || col.T.Name != ddl.Numeric || col.T.IsArray {
-		return nil
-	}
-	migrated := make(map[string]bool)
-	for _, spIdx := range spTable.Indexes {
-		migrated[spIdx.Id] = true
-	}
-	var indexes []string
-	for _, srcIdx := range conv.SrcSchema[tableId].Indexes {
-		if migrated[srcIdx.Id] {
-			continue
+	var l []Issue
+	for _, srcIndex := range internal.PGNumericSkippedIndexes(conv, tableId) {
+		var cols []string
+		for _, k := range srcIndex.Keys {
+			cols = append(cols, fmt.Sprintf("'%s'", spTable.ColDefs[k.ColId].Name))
 		}
-		hasKey, allKeysMigrated := false, true
-		for _, k := range srcIdx.Keys {
-			if k.ColId == colId {
-				hasKey = true
-			}
-			if _, ok := spTable.ColDefs[k.ColId]; !ok {
-				allKeysMigrated = false
-			}
+		kind := "Index"
+		if srcIndex.Unique {
+			kind = "Unique index"
 		}
-		if !hasKey || !allKeysMigrated {
-			continue
+		noun := "column"
+		if len(cols) > 1 {
+			noun = "columns"
 		}
-		kind := "index"
-		if srcIdx.Unique {
-			kind = "unique index"
-		}
-		indexes = append(indexes, fmt.Sprintf("%s '%s'", kind, srcIdx.Name))
+		l = append(l, Issue{
+			Category:    IssueDB[issue].Category,
+			Description: fmt.Sprintf("Table '%s': %s '%s' on %s %s was not migrated. %s", spTable.Name, kind, srcIndex.Name, noun, joinWithAnd(cols), IssueDB[issue].Brief),
+		})
 	}
-	return indexes
+	return l
 }
 
 // joinWithAnd joins items as "a", "a and b" or "a, b and c".

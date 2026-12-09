@@ -416,9 +416,11 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDLHelper(conv *internal.Conv, tod
 		// Spanner PostgreSQL does not support indexes on NUMERIC columns. Like a
 		// NUMERIC primary key column (see ToPGDialectType), a NUMERIC key column
 		// of a unique index is mapped to varchar so that the unique index is kept.
-		if conv.SpDialect == constants.DIALECT_POSTGRESQL && ty.Name == ddl.Numeric && !ty.IsArray && isUniqueIndexKey(srcColId, srcTable) {
+		if conv.SpDialect == constants.DIALECT_POSTGRESQL && ty.Name == ddl.Numeric && !ty.IsArray && IsUniqueIndexKey(srcColId, srcTable) {
 			ty = ddl.Type{Name: ddl.String, Len: ddl.MaxLength}
-			issues = append(issues, internal.NumericPKNotSupported)
+			if findSchemaIssue(issues, internal.NumericPKNotSupported) == -1 {
+				issues = append(issues, internal.NumericPKNotSupported)
+			}
 		}
 
 		// TODO(hengfeng): add issues for all elements of srcCol.Ignored.
@@ -737,9 +739,9 @@ func cvtIndexes(conv *internal.Conv, tableId string, srcIndexes []schema.Index, 
 	return spIndexes
 }
 
-// isUniqueIndexKey reports whether colId is a key column of a unique index of
+// IsUniqueIndexKey reports whether colId is a key column of a unique index of
 // table.
-func isUniqueIndexKey(colId string, table schema.Table) bool {
+func IsUniqueIndexKey(colId string, table schema.Table) bool {
 	for _, index := range table.Indexes {
 		if !index.Unique {
 			continue
@@ -753,54 +755,42 @@ func isUniqueIndexKey(colId string, table schema.Table) bool {
 	return false
 }
 
-// addPGNumericIndexIssues adds a NumericIndexNotSupported issue to each NUMERIC
-// key column of a source index of the given tables that is not in the Spanner
-// schema because of that column: Spanner PostgreSQL does not support indexes on
-// NUMERIC columns, so CvtIndexHelper skips such indexes. It runs once all
-// tables are converted, so that it sees the final column types and indexes.
+// addPGNumericIndexIssues adds the table level issue NumericIndexNotSupported
+// to each of the given tables that has a source index skipped because of a
+// NUMERIC key column (see internal.PGNumericSkippedIndexes): Spanner
+// PostgreSQL does not support indexes on NUMERIC columns, so CvtIndexHelper
+// skips such indexes. It removes the issue from a table that no longer has
+// such an index. It runs once all tables are converted, so that it sees the
+// final column types and indexes.
 func addPGNumericIndexIssues(conv *internal.Conv, tableIds []string) {
 	if conv.SpDialect != constants.DIALECT_POSTGRESQL {
 		return
 	}
+	if conv.SchemaIssues == nil {
+		conv.SchemaIssues = make(map[string]internal.TableIssues)
+	}
 	for _, tableId := range tableIds {
-		spTable, ok := conv.SpSchema[tableId]
-		if !ok {
+		if _, ok := conv.SpSchema[tableId]; !ok {
 			continue
 		}
-		migrated := make(map[string]bool)
-		for _, spIndex := range spTable.Indexes {
-			migrated[spIndex.Id] = true
-		}
-		for _, srcIndex := range conv.SrcSchema[tableId].Indexes {
-			if migrated[srcIndex.Id] {
+		tableIssues := conv.SchemaIssues[tableId]
+		if len(internal.PGNumericSkippedIndexes(conv, tableId)) > 0 {
+			if !IsSchemaIssuePresent(tableIssues.TableLevelIssues, internal.NumericIndexNotSupported) {
+				tableIssues.TableLevelIssues = append(tableIssues.TableLevelIssues, internal.NumericIndexNotSupported)
+			}
+		} else {
+			if !IsSchemaIssuePresent(tableIssues.TableLevelIssues, internal.NumericIndexNotSupported) {
 				continue
 			}
-			var numericKeys []string
-			allKeysMigrated := true
-			for _, k := range srcIndex.Keys {
-				col, ok := spTable.ColDefs[k.ColId]
-				if !ok {
-					allKeysMigrated = false
-					break
-				}
-				if col.T.Name == ddl.Numeric && !col.T.IsArray {
-					numericKeys = append(numericKeys, k.ColId)
+			var kept []internal.SchemaIssue
+			for _, issue := range tableIssues.TableLevelIssues {
+				if issue != internal.NumericIndexNotSupported {
+					kept = append(kept, issue)
 				}
 			}
-			if !allKeysMigrated {
-				continue
-			}
-			for _, colId := range numericKeys {
-				tableIssues := conv.SchemaIssues[tableId]
-				if tableIssues.ColumnLevelIssues == nil {
-					tableIssues.ColumnLevelIssues = make(map[string][]internal.SchemaIssue)
-				}
-				if findSchemaIssue(tableIssues.ColumnLevelIssues[colId], internal.NumericIndexNotSupported) == -1 {
-					tableIssues.ColumnLevelIssues[colId] = append(tableIssues.ColumnLevelIssues[colId], internal.NumericIndexNotSupported)
-				}
-				conv.SchemaIssues[tableId] = tableIssues
-			}
+			tableIssues.TableLevelIssues = kept
 		}
+		conv.SchemaIssues[tableId] = tableIssues
 	}
 }
 
