@@ -1003,8 +1003,8 @@ func (isi InfoSchemaImpl) GetIndexes(conv *internal.Conv, table common.SchemaAnd
 	//   - an index that references a column not present in colNameIdMap (e.g. a
 	//     HIDDEN temporal period column filtered out by GetColumns).
 	skipped := make(map[string]bool)
-	// Filters are reported after all rows are read, since whether Spanner
-	// keeps one depends on the index's key columns.
+	// Filters are reported after all rows are read, since whether the
+	// Spanner index is equivalent depends on the index's key columns.
 	filters := make(map[string]string)
 	keyColumns := make(map[string][]string)
 	for rows.Next() {
@@ -1055,18 +1055,39 @@ func (isi InfoSchemaImpl) GetIndexes(conv *internal.Conv, table common.SchemaAnd
 		}
 		indexMap[name] = index
 	}
+	// hasPK is looked up only if an index needs it.
+	var hasPK *bool
 	for _, k := range indexNames {
 		filter, ok := filters[k]
 		if !ok {
 			continue
 		}
-		// In the PostgreSQL dialect, Spanner keeps a unique index's
-		// WHERE <col> IS NOT NULL filter on its key columns, so a source
-		// filter that only excludes rows with NULL keys is not lost.
-		if !skipped[k] && indexMap[k].Unique && conv.SpDialect == constants.DIALECT_POSTGRESQL && isNotNullFilterOnColumns(filter, keyColumns[k]) {
-			continue
+		msg := fmt.Sprintf("Index %s on table %s.%s has the filter %s, which is not migrated", k, table.Schema, table.Name, filter)
+		// Spanner's PostgreSQL dialect creates every unique index with
+		// WHERE <key column> IS NOT NULL on all of its key columns, even
+		// when the source index has no filter. A source filter of
+		// IS NOT NULL terms on key columns is therefore covered by it.
+		if !skipped[k] && indexMap[k].Unique && conv.SpDialect == constants.DIALECT_POSTGRESQL {
+			if onKeys, allKeys := notNullFilterKeyCoverage(filter, keyColumns[k]); onKeys {
+				if !allKeys {
+					// Spanner also leaves out rows with a NULL in the other
+					// key columns, which the source index still checks.
+					conv.Unexpected(msg + ": Spanner's PostgreSQL dialect leaves rows with a NULL in any key column out of a unique index, so it can accept rows that the source rejected")
+					continue
+				}
+				if hasPK == nil {
+					b := isi.tableHasPrimaryKey(table)
+					hasPK = &b
+				}
+				// Without a primary key, SMT can promote this index to the
+				// primary key, whose columns are NOT NULL, so the filter is
+				// lost and still reported.
+				if *hasPK {
+					continue
+				}
+			}
 		}
-		msg := fmt.Sprintf("Index %s on table %s.%s has the filter %s, which is not migrated: the Spanner index covers all rows", k, table.Schema, table.Name, filter)
+		msg += ": the Spanner index covers all rows"
 		if indexMap[k].Unique {
 			msg += ", so as a unique index it can reject rows that the source allowed"
 		}
@@ -1088,26 +1109,47 @@ var notNullTermRegex = regexp.MustCompile(`(?i)^\[((?:[^\]]|\]\])+)\]\s+IS\s+NOT
 
 var andRegex = regexp.MustCompile(`(?i)\s+AND\s+`)
 
-// isNotNullFilterOnColumns reports whether filter is a conjunction of
-// <col> IS NOT NULL terms that names exactly the given columns.
-func isNotNullFilterOnColumns(filter string, columns []string) bool {
-	want := make(map[string]bool)
-	for _, c := range columns {
-		want[c] = true
-	}
-	got := make(map[string]bool)
+// notNullFilterKeyCoverage reports whether filter is a conjunction of
+// <col> IS NOT NULL terms on key columns only (onKeys) and, if so, whether
+// the terms name every key column (allKeys). Names are compared
+// case-insensitively, as SQL Server does under its default collation.
+func notNullFilterKeyCoverage(filter string, columns []string) (onKeys, allKeys bool) {
+	named := make([]bool, len(columns))
 	for _, term := range andRegex.Split(trimOuterParens(filter), -1) {
 		m := notNullTermRegex.FindStringSubmatch(trimOuterParens(term))
 		if m == nil {
-			return false
+			return false, false
 		}
 		col := strings.ReplaceAll(m[1], "]]", "]")
-		if !want[col] {
-			return false
+		found := false
+		for i, c := range columns {
+			if strings.EqualFold(c, col) {
+				named[i] = true
+				found = true
+			}
 		}
-		got[col] = true
+		if !found {
+			return false, false
+		}
 	}
-	return len(got) == len(want)
+	for _, n := range named {
+		if !n {
+			return true, false
+		}
+	}
+	return true, true
+}
+
+// tableHasPrimaryKey reports whether the table has a primary key. If that
+// can't be checked, it returns false, so that a filter is still reported.
+func (isi InfoSchemaImpl) tableHasPrimaryKey(table common.SchemaAndName) bool {
+	q := `SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(QUOTENAME(@p1) + '.' + QUOTENAME(@p2)) AND is_primary_key = 1;`
+	var count int64
+	if err := isi.Db.QueryRow(q, table.Schema, table.Name).Scan(&count); err != nil {
+		logger.Log.Warn(fmt.Sprintf("Couldn't check for a primary key on table %s.%s: %v", table.Schema, table.Name, err))
+		return false
+	}
+	return count > 0
 }
 
 // reportFullTextIndex reports the table's full-text index, if any, as skipped.
