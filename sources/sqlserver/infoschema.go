@@ -604,6 +604,10 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 	// information_schema.COLUMNS carries no identity information, so IsIdentity
 	// is fetched via COLUMNPROPERTY. QUOTENAME handles table names containing
 	// dots (e.g. [go.get]).
+	//
+	// explicit_collation is the collation of a column declared with a collation
+	// other than the database default (e.g. COLLATE Cyrillic_General_CI_AS), and
+	// NULL otherwise.
 	q := `
 		SELECT 
 			column_name, 
@@ -613,7 +617,9 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 			character_maximum_length, 
 			numeric_precision, 
 			numeric_scale,
-			COLUMNPROPERTY(OBJECT_ID(QUOTENAME(table_schema) + '.' + QUOTENAME(table_name)), column_name, 'IsIdentity') AS is_identity
+			COLUMNPROPERTY(OBJECT_ID(QUOTENAME(table_schema) + '.' + QUOTENAME(table_name)), column_name, 'IsIdentity') AS is_identity,
+			CASE WHEN collation_name COLLATE DATABASE_DEFAULT <> CONVERT(sysname, DATABASEPROPERTYEX(DB_NAME(), 'Collation')) COLLATE DATABASE_DEFAULT
+				THEN collation_name END AS explicit_collation
 		FROM information_schema.COLUMNS 
 		WHERE table_schema = @p1 and table_name = @p2 
 			AND ISNULL(COLUMNPROPERTY(OBJECT_ID(QUOTENAME(table_schema) + '.' + QUOTENAME(table_name)), column_name, 'IsHidden'), 0) = 0
@@ -628,11 +634,11 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 	var colIds []string
 	var colName, dataType string
 	var isNullable string
-	var colDefault sql.NullString
+	var colDefault, explicitCollation sql.NullString
 	// elementDataType
 	var charMaxLen, numericPrecision, numericScale, isIdentity sql.NullInt64
 	for cols.Next() {
-		err := cols.Scan(&colName, &dataType, &isNullable, &colDefault, &charMaxLen, &numericPrecision, &numericScale, &isIdentity)
+		err := cols.Scan(&colName, &dataType, &isNullable, &colDefault, &charMaxLen, &numericPrecision, &numericScale, &isIdentity, &explicitCollation)
 		if err != nil {
 			conv.Unexpected(fmt.Sprintf("Can't scan: %v", err))
 			continue
@@ -703,11 +709,30 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 			AutoGen:         colAutoGen,
 			DefaultValue:    defaultVal,
 			GeneratedColumn: generatedCol,
+			Collation:       nonBinaryCollation(explicitCollation),
 		}
 		colDefs[colId] = c
 		colIds = append(colIds, colId)
 	}
 	return colDefs, colIds, nil
+}
+
+// nonBinaryCollation returns a column collation if it compares values
+// differently from Spanner, which compares strings by their bytes, and ""
+// otherwise. Binary collations (a _BIN or _BIN2 part in the name, e.g.
+// Latin1_General_100_BIN2_UTF8) compare by code point; any other collation,
+// such as Cyrillic_General_CI_AS, does not.
+func nonBinaryCollation(collation sql.NullString) string {
+	c := strings.TrimSpace(collation.String)
+	if !collation.Valid || c == "" {
+		return ""
+	}
+	for _, part := range strings.Split(strings.ToUpper(c), "_") {
+		if part == "BIN" || part == "BIN2" {
+			return ""
+		}
+	}
+	return c
 }
 
 func (isi InfoSchemaImpl) getComputedColumns(conv *internal.Conv, table common.SchemaAndName) map[string]sqlServerComputedCol {
