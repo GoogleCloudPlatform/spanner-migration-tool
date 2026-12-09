@@ -1188,6 +1188,7 @@ func (tableHandler *TableAPIHandler) restoreTableHelper(w http.ResponseWriter, t
 			session.UpdateSessionFile()
 		}
 	}
+	common.TruncatePrimaryKey(conv, tableId)
 	sessionState.Conv = conv
 	primarykey.DetectHotspot()
 
@@ -1376,6 +1377,7 @@ func dropTableHelper(w http.ResponseWriter, tableId string) session.ConvWithMeta
 	}
 	delete(syntheticPkey, tableId)
 	delete(sessionState.Conv.UniquePKey, tableId)
+	delete(sessionState.Conv.TruncatedPrimaryKeys, tableId)
 	if srcTable, ok := sessionState.Conv.SrcSchema[tableId]; ok {
 		delete(sessionState.Conv.ToSpanner, srcTable.Name)
 	}
@@ -1606,6 +1608,8 @@ func setShardIdColumnAsPrimaryKeyPerTable(isAddedAtFirst bool, table ddl.CreateT
 		pkRequest.Columns = append(pkRequest.Columns, ddl.IndexKey{ColId: table.ShardIdColumn, Order: size + 1})
 	}
 	primarykey.UpdatePrimaryKey(pkRequest)
+	// Adding the shard id column can take the key over Spanner's limit.
+	common.TruncatePrimaryKey(session.GetSessionState().Conv, table.Id)
 }
 
 func addShardIdColumnToForeignKeys(isAddedAtFirst bool) {

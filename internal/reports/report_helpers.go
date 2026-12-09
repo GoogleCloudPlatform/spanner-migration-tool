@@ -134,6 +134,9 @@ func buildTableReport(conv *internal.Conv, tableId string, badWrites map[string]
 		tr.Warnings = warnings
 		schemaIssues := conv.SchemaIssues[tableId].TableLevelIssues
 		tr.Errors = countActionableIssues(schemaIssues)
+		if slices.Contains(schemaIssues, internal.PrimaryKeyTruncated) {
+			tr.Warnings++
+		}
 		if pk, ok := conv.SyntheticPKeys[tableId]; ok {
 			tr.SyntheticPKey = pk.ColId
 			synthColName := conv.SpSchema[tableId].ColDefs[pk.ColId].Name
@@ -295,6 +298,9 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 
 		if p.severity == warning {
 			l = append(l, buildDroppedDependentIssues(conv, tableId)...)
+			if slices.Contains(tableLevelIssues, internal.PrimaryKeyTruncated) {
+				l = append(l, buildTableLevelIssues(conv, tableId, []internal.SchemaIssue{internal.PrimaryKeyTruncated}, warning)...)
+			}
 		}
 
 		// added if condition to add table level Errors
@@ -967,6 +973,8 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",
 		CategoryDescription: "Indexes or foreign keys were dropped because a column they used was deleted"},
+	internal.PrimaryKeyTruncated: {Brief: fmt.Sprintf("Spanner allows at most %d primary key columns, so only the first %d columns of the primary key are used. Rows that differ only in the other columns will collide on the key", ddl.MaxKeyColumns, ddl.MaxKeyColumns), Severity: warning, Category: "PRIMARY_KEY_TRUNCATED",
+		CategoryDescription: fmt.Sprintf("Primary key had more than %d columns and was cut to its first %d", ddl.MaxKeyColumns, ddl.MaxKeyColumns)},
 }
 
 type Severity int
@@ -985,7 +993,8 @@ func countActionableIssues(issues []internal.SchemaIssue) int64 {
 	for _, issue := range issues {
 		// Notes and warnings about skipped disabled/unusable source objects are
 		// informational and do not leave broken Spanner schema state.
-		if IssueDB[issue].Severity == note || issue == internal.DisabledObjectSkipped {
+		// A truncated primary key is counted as a warning instead.
+		if IssueDB[issue].Severity == note || issue == internal.DisabledObjectSkipped || issue == internal.PrimaryKeyTruncated {
 			continue
 		}
 		count++
@@ -1000,8 +1009,9 @@ type tableIssueDescriber func(conv *internal.Conv, tableId string) (string, bool
 // tableIssueDescribers holds the table level issues whose description needs
 // details of the table, e.g. its parent tables.
 var tableIssueDescribers = map[internal.SchemaIssue]tableIssueDescriber{
-	internal.InheritedTable:     describeInheritedTable,
-	internal.NonPublicSchemaRef: describeNonPublicSchemaRef,
+	internal.InheritedTable:      describeInheritedTable,
+	internal.NonPublicSchemaRef:  describeNonPublicSchemaRef,
+	internal.PrimaryKeyTruncated: describePrimaryKeyTruncated,
 }
 
 // buildDroppedDependentIssues renders one warning per index or foreign key of
@@ -1077,6 +1087,32 @@ func describeNonPublicSchemaRef(conv *internal.Conv, tableId string) (string, bo
 		return "", false
 	}
 	return fmt.Sprintf("Reference(s) to table(s) outside the '%s' schema (%s) are ignored", constants.PG_DEFAULT_SCHEMA, strings.Join(refs, ", ")), true
+}
+
+// describePrimaryKeyTruncated names the columns removed from the table's
+// primary key and explains the risk of rows colliding on the shorter key.
+func describePrimaryKeyTruncated(conv *internal.Conv, tableId string) (string, bool) {
+	var cols []batchedCol
+	for _, colId := range conv.TruncatedPrimaryKeys[tableId] {
+		name := colId
+		if colDef, ok := conv.SpSchema[tableId].ColDefs[colId]; ok {
+			name = colDef.Name
+		} else if srcCol, ok := conv.SrcSchema[tableId].ColDefs[colId]; ok {
+			name = srcCol.Name
+		}
+		cols = append(cols, batchedCol{name: name})
+	}
+	if len(cols) == 0 {
+		return "", false
+	}
+	removed, these := "was removed from the key and kept as a regular column", "this column"
+	if len(cols) > 1 {
+		removed, these = "were removed from the key and kept as regular columns", "these columns"
+	}
+	return fmt.Sprintf("Spanner allows at most %d primary key columns, so the primary key was cut to its first %d columns: %s %s. "+
+		"Rows that differ only in %s will have the same key and collide in Spanner. "+
+		"Please review the primary key, e.g. use a synthetic key, or a composite or hashed key that keeps rows unique",
+		ddl.MaxKeyColumns, ddl.MaxKeyColumns, describeBatchedCols(cols, false), removed, these), true
 }
 
 // AnalyzeCols returns information about the quality of schema mappings

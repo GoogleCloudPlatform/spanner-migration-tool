@@ -15,7 +15,13 @@
 package api
 
 import (
+	"fmt"
 	"testing"
+
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/spanner/ddl"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/webv2/session"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestHasCycleCheckDfs(t *testing.T) {
@@ -85,6 +91,45 @@ func TestHasCycleCheckDfs(t *testing.T) {
 			if result != tt.expected {
 				t.Errorf("Expected %v, got %v", tt.expected, result)
 			}
+		})
+	}
+}
+
+// Making the shard id column part of a 16 column primary key would give it 17
+// columns, so the key is cut back to 16, keeping the shard id column.
+func TestSetShardIdColumnAsPrimaryKeyPerTable_TruncatesKey(t *testing.T) {
+	sessionState := session.GetSessionState()
+	savedConv := sessionState.Conv
+	defer func() { sessionState.Conv = savedConv }()
+	for _, addedAtFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("addedAtFirst=%v", addedAtFirst), func(t *testing.T) {
+			table := ddl.CreateTable{Name: "wide_pk", Id: "t1", ColDefs: map[string]ddl.ColumnDef{}, ShardIdColumn: "shard"}
+			for i := 1; i <= 16; i++ {
+				id := fmt.Sprintf("pk%d", i)
+				table.ColIds = append(table.ColIds, id)
+				table.ColDefs[id] = ddl.ColumnDef{Name: id, Id: id, T: ddl.Type{Name: ddl.Int64}, NotNull: true}
+				table.PrimaryKeys = append(table.PrimaryKeys, ddl.IndexKey{ColId: id, Order: i})
+			}
+			table.ColIds = append(table.ColIds, "shard")
+			table.ColDefs["shard"] = ddl.ColumnDef{Name: "migration_shard_id", Id: "shard", T: ddl.Type{Name: ddl.String, Len: 50}}
+
+			sessionState.Conv = internal.MakeConv()
+			sessionState.Conv.SpSchema["t1"] = table
+			sessionState.Conv.SchemaIssues["t1"] = internal.TableIssues{ColumnLevelIssues: map[string][]internal.SchemaIssue{}}
+
+			setShardIdColumnAsPrimaryKeyPerTable(addedAtFirst, table)
+
+			keys := sessionState.Conv.SpSchema["t1"].PrimaryKeys
+			assert.Equal(t, ddl.MaxKeyColumns, len(keys))
+			var keyCols []string
+			for _, k := range keys {
+				keyCols = append(keyCols, k.ColId)
+			}
+			assert.Contains(t, keyCols, "shard")
+			assert.NotContains(t, keyCols, "pk16")
+			assert.Equal(t, []string{"pk16"}, sessionState.Conv.TruncatedPrimaryKeys["t1"])
+			assert.Contains(t, sessionState.Conv.SchemaIssues["t1"].TableLevelIssues, internal.PrimaryKeyTruncated)
+			assert.Contains(t, sessionState.Conv.SpSchema["t1"].ColIds, "pk16")
 		})
 	}
 }

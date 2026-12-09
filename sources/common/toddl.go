@@ -34,6 +34,8 @@ import (
 	"fmt"
 	"golang.org/x/exp/maps"
 	"reflect"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -41,6 +43,7 @@ import (
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/expressions_api"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/logger"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/schema"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/spanner/ddl"
 )
@@ -98,6 +101,7 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDL(conv *internal.Conv, toddl ToD
 	if attributes.IsSharded {
 		conv.AddShardIdColumn()
 	}
+	TruncatePrimaryKeys(conv, tableIds)
 
 	if ss.DdlV != nil && conv.SpProjectId != "" && conv.SpInstanceId != "" {
 		// Process and verify Spanner DDL expressions
@@ -636,6 +640,89 @@ func cvtPrimaryKeys(srcKeys []schema.Key) []ddl.IndexKey {
 		spKeys = append(spKeys, ddl.IndexKey{ColId: k.ColId, Desc: k.Desc, Order: k.Order})
 	}
 	return spKeys
+}
+
+// TruncatePrimaryKeys applies TruncatePrimaryKey to each of the tables.
+func TruncatePrimaryKeys(conv *internal.Conv, tableIds []string) {
+	for _, tableId := range tableIds {
+		TruncatePrimaryKey(conv, tableId)
+	}
+}
+
+// TruncatePrimaryKey cuts a primary key with more than ddl.MaxKeyColumns
+// columns down to its first ddl.MaxKeyColumns columns by key order, so that
+// Spanner accepts the table. The shard id column is always kept, since it
+// keeps the rows of different shards apart. The removed columns stay on the
+// table as non-key columns, and the table gets a PrimaryKeyTruncated warning.
+func TruncatePrimaryKey(conv *internal.Conv, tableId string) {
+	spTable, ok := conv.SpSchema[tableId]
+	if !ok || len(spTable.PrimaryKeys) <= ddl.MaxKeyColumns {
+		return
+	}
+	keys := append([]ddl.IndexKey(nil), spTable.PrimaryKeys...)
+	sort.SliceStable(keys, func(i, j int) bool { return keys[i].Order < keys[j].Order })
+	isShardId := func(k ddl.IndexKey) bool {
+		return spTable.ShardIdColumn != "" && k.ColId == spTable.ShardIdColumn
+	}
+	free := ddl.MaxKeyColumns
+	if slices.ContainsFunc(keys, isShardId) {
+		free--
+	}
+	var kept []ddl.IndexKey
+	var dropped []string
+	for _, k := range keys {
+		if !isShardId(k) {
+			if free == 0 {
+				dropped = append(dropped, k.ColId)
+				continue
+			}
+			free--
+		}
+		k.Order = len(kept) + 1
+		kept = append(kept, k)
+	}
+	spTable.PrimaryKeys = kept
+	conv.SpSchema[tableId] = spTable
+
+	// A key taken from a unique index now covers only the kept columns.
+	if uniqueCols, ok := conv.UniquePKey[tableId]; ok {
+		var keptUniqueCols []string
+		for _, colId := range uniqueCols {
+			if !slices.Contains(dropped, colId) {
+				keptUniqueCols = append(keptUniqueCols, colId)
+			}
+		}
+		conv.UniquePKey[tableId] = keptUniqueCols
+	}
+	tableIssues := conv.SchemaIssues[tableId]
+	for _, colId := range dropped {
+		issues := removeSchemaIssue(tableIssues.ColumnLevelIssues[colId], internal.UniqueIndexPrimaryKey)
+		issues = removeSchemaIssue(issues, internal.UniqueIndexPrimaryKeyNullable)
+		if len(issues) == 0 {
+			delete(tableIssues.ColumnLevelIssues, colId)
+		} else {
+			tableIssues.ColumnLevelIssues[colId] = issues
+		}
+	}
+	if !IsSchemaIssuePresent(tableIssues.TableLevelIssues, internal.PrimaryKeyTruncated) {
+		tableIssues.TableLevelIssues = append(tableIssues.TableLevelIssues, internal.PrimaryKeyTruncated)
+	}
+	if conv.SchemaIssues == nil {
+		conv.SchemaIssues = make(map[string]internal.TableIssues)
+	}
+	conv.SchemaIssues[tableId] = tableIssues
+
+	if conv.TruncatedPrimaryKeys == nil {
+		conv.TruncatedPrimaryKeys = make(map[string][]string)
+	}
+	for _, colId := range dropped {
+		if !slices.Contains(conv.TruncatedPrimaryKeys[tableId], colId) {
+			conv.TruncatedPrimaryKeys[tableId] = append(conv.TruncatedPrimaryKeys[tableId], colId)
+		}
+	}
+	// The removed columns now count towards the non-key column size.
+	ComputeNonKeyColumnSize(conv, tableId)
+	logger.Log.Warn(fmt.Sprintf("Table %s: the primary key has %d columns, but Spanner allows at most %d, so only its first %d columns are used as the primary key", spTable.Name, len(keys), ddl.MaxKeyColumns, ddl.MaxKeyColumns))
 }
 
 func appendTableLevelIssue(conv *internal.Conv, tableId string, issue internal.SchemaIssue) {
