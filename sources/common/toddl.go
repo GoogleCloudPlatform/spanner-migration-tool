@@ -126,6 +126,7 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDL(conv *internal.Conv, toddl ToD
 	}
 
 	internal.ResolveRefs(conv)
+	addPGNumericIndexIssues(conv, tableIds)
 	return nil
 }
 
@@ -412,6 +413,15 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDLHelper(conv *internal.Conv, tod
 
 		isPk := IsPrimaryKey(srcColId, srcTable)
 		ty, issues := toddl.ToSpannerType(conv, "", srcCol.Type, isPk)
+		// Spanner PostgreSQL does not support indexes on NUMERIC columns. Like a
+		// NUMERIC primary key column (see ToPGDialectType), a NUMERIC key column
+		// of a unique index is mapped to varchar so that the unique index is kept.
+		if conv.SpDialect == constants.DIALECT_POSTGRESQL && ty.Name == ddl.Numeric && !ty.IsArray && IsUniqueIndexKey(srcColId, srcTable) {
+			ty = ddl.Type{Name: ddl.String, Len: ddl.MaxLength}
+			if findSchemaIssue(issues, internal.NumericPKNotSupported) == -1 {
+				issues = append(issues, internal.NumericPKNotSupported)
+			}
+		}
 
 		// TODO(hengfeng): add issues for all elements of srcCol.Ignored.
 		if srcCol.Ignored.ForeignKey {
@@ -729,6 +739,61 @@ func cvtIndexes(conv *internal.Conv, tableId string, srcIndexes []schema.Index, 
 	return spIndexes
 }
 
+// IsUniqueIndexKey reports whether colId is a key column of a unique index of
+// table.
+func IsUniqueIndexKey(colId string, table schema.Table) bool {
+	for _, index := range table.Indexes {
+		if !index.Unique {
+			continue
+		}
+		for _, k := range index.Keys {
+			if k.ColId == colId {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// addPGNumericIndexIssues adds the table level issue NumericIndexNotSupported
+// to each of the given tables that has a source index skipped because of a
+// NUMERIC key column (see internal.PGNumericSkippedIndexes): Spanner
+// PostgreSQL does not support indexes on NUMERIC columns, so CvtIndexHelper
+// skips such indexes. It removes the issue from a table that no longer has
+// such an index. It runs once all tables are converted, so that it sees the
+// final column types and indexes.
+func addPGNumericIndexIssues(conv *internal.Conv, tableIds []string) {
+	if conv.SpDialect != constants.DIALECT_POSTGRESQL {
+		return
+	}
+	if conv.SchemaIssues == nil {
+		conv.SchemaIssues = make(map[string]internal.TableIssues)
+	}
+	for _, tableId := range tableIds {
+		if _, ok := conv.SpSchema[tableId]; !ok {
+			continue
+		}
+		tableIssues := conv.SchemaIssues[tableId]
+		if len(internal.PGNumericSkippedIndexes(conv, tableId)) > 0 {
+			if !IsSchemaIssuePresent(tableIssues.TableLevelIssues, internal.NumericIndexNotSupported) {
+				tableIssues.TableLevelIssues = append(tableIssues.TableLevelIssues, internal.NumericIndexNotSupported)
+			}
+		} else {
+			if !IsSchemaIssuePresent(tableIssues.TableLevelIssues, internal.NumericIndexNotSupported) {
+				continue
+			}
+			var kept []internal.SchemaIssue
+			for _, issue := range tableIssues.TableLevelIssues {
+				if issue != internal.NumericIndexNotSupported {
+					kept = append(kept, issue)
+				}
+			}
+			tableIssues.TableLevelIssues = kept
+		}
+		conv.SchemaIssues[tableId] = tableIssues
+	}
+}
+
 func SrcTableToSpannerDDL(conv *internal.Conv, toddl ToDdl, srcTable schema.Table, ddlVerifier expressions_api.DDLVerifier) error {
 	schemaToSpanner := SchemaToSpannerImpl{
 		DdlV: ddlVerifier,
@@ -749,6 +814,7 @@ func SrcTableToSpannerDDL(conv *internal.Conv, toddl ToDdl, srcTable schema.Tabl
 	}
 
 	internal.ResolveRefs(conv)
+	addPGNumericIndexIssues(conv, []string{srcTable.Id})
 	return nil
 }
 

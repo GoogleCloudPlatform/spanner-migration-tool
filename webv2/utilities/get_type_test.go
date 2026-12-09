@@ -35,6 +35,8 @@ func TestGetType(t *testing.T) {
 		source     string
 		dialect    string
 		srcCol     schema.Column
+		indexes    []schema.Index
+		isPk       bool
 		newType    string
 		wantType   ddl.Type
 		wantErr    bool
@@ -126,10 +128,73 @@ func TestGetType(t *testing.T) {
 			wantErr:    false,
 			wantIssues: []internal.SchemaIssue{internal.Widened, internal.DefaultValue, internal.AutoIncrement},
 		},
+		{
+			// Spanner PostgreSQL does not support indexes on NUMERIC columns, so
+			// a NUMERIC key column of a unique index is mapped to varchar, as in
+			// the initial conversion.
+			name:       "PostgreSQL numeric unique index key with PG dialect",
+			driver:     constants.POSTGRES,
+			source:     constants.POSTGRES,
+			dialect:    constants.DIALECT_POSTGRESQL,
+			srcCol:     schema.Column{Name: "col1", Type: schema.Type{Name: "numeric"}},
+			indexes:    []schema.Index{{Name: "col1_uk", Unique: true, Keys: []schema.Key{{ColId: colId}}}},
+			newType:    ddl.Numeric,
+			wantType:   ddl.Type{Name: ddl.String, Len: ddl.MaxLength},
+			wantIssues: []internal.SchemaIssue{internal.NumericPKNotSupported},
+		},
+		{
+			name:       "MySQL decimal unique index key with PG dialect",
+			driver:     constants.MYSQL,
+			source:     constants.MYSQL,
+			dialect:    constants.DIALECT_POSTGRESQL,
+			srcCol:     schema.Column{Name: "col1", Type: schema.Type{Name: "decimal", Mods: []int64{10, 2}}},
+			indexes:    []schema.Index{{Name: "col1_uk", Unique: true, Keys: []schema.Key{{ColId: "c0"}, {ColId: colId}}}},
+			newType:    "",
+			wantType:   ddl.Type{Name: ddl.String, Len: ddl.MaxLength},
+			wantIssues: []internal.SchemaIssue{internal.NumericPKNotSupported},
+		},
+		{
+			name:     "PostgreSQL numeric non-unique index key with PG dialect",
+			driver:   constants.POSTGRES,
+			source:   constants.POSTGRES,
+			dialect:  constants.DIALECT_POSTGRESQL,
+			srcCol:   schema.Column{Name: "col1", Type: schema.Type{Name: "numeric"}},
+			indexes:  []schema.Index{{Name: "col1_ix", Keys: []schema.Key{{ColId: colId}}}},
+			newType:  ddl.Numeric,
+			wantType: ddl.Type{Name: ddl.Numeric},
+		},
+		{
+			name:     "PostgreSQL numeric unique index key with GoogleSQL dialect",
+			driver:   constants.POSTGRES,
+			source:   constants.POSTGRES,
+			dialect:  constants.DIALECT_GOOGLESQL,
+			srcCol:   schema.Column{Name: "col1", Type: schema.Type{Name: "numeric", Mods: []int64{10, 2}}},
+			indexes:  []schema.Index{{Name: "col1_uk", Unique: true, Keys: []schema.Key{{ColId: colId}}}},
+			newType:  ddl.Numeric,
+			wantType: ddl.Type{Name: ddl.Numeric},
+		},
+		{
+			// A primary key column already gets NumericPKNotSupported from the
+			// type mapping, and gets it only once.
+			name:       "PostgreSQL numeric primary key and unique index key with PG dialect",
+			isPk:       true,
+			driver:     constants.POSTGRES,
+			source:     constants.POSTGRES,
+			dialect:    constants.DIALECT_POSTGRESQL,
+			srcCol:     schema.Column{Name: "col1", Type: schema.Type{Name: "numeric"}},
+			indexes:    []schema.Index{{Name: "col1_uk", Unique: true, Keys: []schema.Key{{ColId: colId}}}},
+			newType:    ddl.Numeric,
+			wantType:   ddl.Type{Name: ddl.String, Len: ddl.MaxLength},
+			wantIssues: []internal.SchemaIssue{internal.NumericPKNotSupported},
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			var primaryKeys []schema.Key
+			if tc.isPk {
+				primaryKeys = []schema.Key{{ColId: colId}}
+			}
 			sessionState := session.GetSessionState()
 			sessionState.Driver = tc.driver
 
@@ -144,7 +209,9 @@ func TestGetType(t *testing.T) {
 						ColDefs: map[string]schema.Column{
 							colId: tc.srcCol,
 						},
-						ColIds: []string{colId},
+						ColIds:      []string{colId},
+						PrimaryKeys: primaryKeys,
+						Indexes:     tc.indexes,
 					},
 				},
 				SchemaIssues: map[string]internal.TableIssues{

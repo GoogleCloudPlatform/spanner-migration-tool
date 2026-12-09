@@ -63,6 +63,15 @@ func GetType(conv *internal.Conv, newType, tableId, colId string) (ddl.CreateTab
 		ty = ddl.Type{Name: ddl.String, Len: ddl.MaxLength}
 		issues = append(issues, internal.MultiDimensionalArray)
 	}
+	// Spanner PostgreSQL does not support indexes on NUMERIC columns, so a
+	// NUMERIC key column of a unique index is mapped to varchar, as in the
+	// initial conversion (see common.SchemaToSpannerDDLHelper).
+	if conv.SpDialect == constants.DIALECT_POSTGRESQL && ty.Name == ddl.Numeric && !ty.IsArray && common.IsUniqueIndexKey(colId, conv.SrcSchema[tableId]) {
+		ty = ddl.Type{Name: ddl.String, Len: ddl.MaxLength}
+		if !common.IsSchemaIssuePresent(issues, internal.NumericPKNotSupported) {
+			issues = append(issues, internal.NumericPKNotSupported)
+		}
+	}
 	if srcCol.Ignored.Default {
 		issues = append(issues, internal.DefaultValue)
 	}

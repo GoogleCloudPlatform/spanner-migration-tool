@@ -295,6 +295,7 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 
 		if p.severity == warning {
 			l = append(l, buildDroppedDependentIssues(conv, tableId)...)
+			l = append(l, buildPGNumericIndexIssues(conv, tableId, tableLevelIssues)...)
 		}
 
 		// added if condition to add table level Errors
@@ -795,6 +796,47 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 	return body
 }
 
+// buildPGNumericIndexIssues renders one warning per source index of the table
+// that was skipped because of a NUMERIC key column on a PostgreSQL-dialect
+// database, naming all its key columns. It renders nothing unless the table has
+// the NumericIndexNotSupported issue, and skips indexes that are missing for
+// other reasons (see internal.PGNumericSkippedIndexes).
+func buildPGNumericIndexIssues(conv *internal.Conv, tableId string, tableLevelIssues []internal.SchemaIssue) []Issue {
+	if !slices.Contains(tableLevelIssues, internal.NumericIndexNotSupported) {
+		return nil
+	}
+	issue := internal.NumericIndexNotSupported
+	spTable := conv.SpSchema[tableId]
+	var l []Issue
+	for _, srcIndex := range internal.PGNumericSkippedIndexes(conv, tableId) {
+		var cols []string
+		for _, k := range srcIndex.Keys {
+			cols = append(cols, fmt.Sprintf("'%s'", spTable.ColDefs[k.ColId].Name))
+		}
+		kind := "Index"
+		if srcIndex.Unique {
+			kind = "Unique index"
+		}
+		noun := "column"
+		if len(cols) > 1 {
+			noun = "columns"
+		}
+		l = append(l, Issue{
+			Category:    IssueDB[issue].Category,
+			Description: fmt.Sprintf("Table '%s': %s '%s' on %s %s was not migrated. %s", spTable.Name, kind, srcIndex.Name, noun, joinWithAnd(cols), IssueDB[issue].Brief),
+		})
+	}
+	return l
+}
+
+// joinWithAnd joins items as "a", "a and b" or "a, b and c".
+func joinWithAnd(items []string) string {
+	if len(items) <= 1 {
+		return strings.Join(items, "")
+	}
+	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
+}
+
 // Contains check string present in list.
 func Contains(l []Issue, str string) bool {
 	for _, s := range l {
@@ -967,6 +1009,7 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",
 		CategoryDescription: "Indexes or foreign keys were dropped because a column they used was deleted"},
+	internal.NumericIndexNotSupported: {Brief: "Spanner PostgreSQL does not support indexes on numeric columns", Severity: warning, Category: "NUMERIC_INDEX_NOT_SUPPORTED"},
 }
 
 type Severity int
