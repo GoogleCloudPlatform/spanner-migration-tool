@@ -194,6 +194,9 @@ const (
 	NameCollision
 	UniqueIndexPrimaryKeyNullable
 	DependentObjectDropped
+	ForeignKeyColumnTypeAligned
+	NumericIndexNotSupported
+	ForeignKeyTypeMismatch
 )
 
 const (

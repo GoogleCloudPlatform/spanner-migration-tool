@@ -426,6 +426,12 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 				}
 				l = append(l, toAppend)
 			}
+			if conv.SpDialect == constants.DIALECT_POSTGRESQL && hasSchemaIssue(tableLevelIssues, internal.NumericIndexNotSupported) {
+				l = append(l, skippedPGNumericIndexIssues(conv, tableId)...)
+			}
+			if hasSchemaIssue(tableLevelIssues, internal.ForeignKeyTypeMismatch) {
+				l = append(l, skippedIncompatibleFKIssues(conv, tableId)...)
+			}
 			for _, spIdx := range conv.SpSchema[tableId].Indexes {
 				srcIdx, err := internal.GetSrcIndexFromId(conv.SrcSchema[tableId].Indexes, spIdx.Id)
 				if err != nil {
@@ -967,6 +973,9 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",
 		CategoryDescription: "Indexes or foreign keys were dropped because a column they used was deleted"},
+	internal.ForeignKeyColumnTypeAligned: {Brief: "Column type was changed to match the referenced foreign key column", Severity: warning, Category: "FOREIGN_KEY_COLUMN_TYPE_ALIGNED"},
+	internal.NumericIndexNotSupported:    {Brief: "Spanner PostgreSQL does not support indexes on NUMERIC columns", Severity: warning, Category: "NUMERIC_INDEX_NOT_SUPPORTED"},
+	internal.ForeignKeyTypeMismatch:      {Brief: "Foreign key was skipped because its column types are incompatible with Spanner", Severity: warning, Category: "FOREIGN_KEY_TYPE_MISMATCH"},
 }
 
 type Severity int
@@ -1345,4 +1354,114 @@ func nameCollisionIssue(objectLabel, srcName, spName, tableName, clashKind, clas
 		Category:    IssueDB[internal.NameCollision].Category,
 		Description: desc,
 	}
+}
+
+func hasSchemaIssue(issues []internal.SchemaIssue, target internal.SchemaIssue) bool {
+	for _, iss := range issues {
+		if iss == target {
+			return true
+		}
+	}
+	return false
+}
+
+// skippedPGNumericIndexIssues builds one warning per source index on tableId
+// that was skipped in PostgreSQL dialect because a key column is NUMERIC.
+func skippedPGNumericIndexIssues(conv *internal.Conv, tableId string) []Issue {
+	sp := conv.SpSchema[tableId]
+	src := conv.SrcSchema[tableId]
+	spIdxIds := make(map[string]bool, len(sp.Indexes))
+	for _, idx := range sp.Indexes {
+		spIdxIds[idx.Id] = true
+	}
+	disabled := make(map[string]bool, len(src.DisabledIndexes))
+	for _, name := range src.DisabledIndexes {
+		disabled[name] = true
+	}
+	pkCols := conv.UniquePKey[tableId]
+	var out []Issue
+	for _, srcIdx := range src.Indexes {
+		if spIdxIds[srcIdx.Id] || disabled[srcIdx.Name] {
+			continue
+		}
+		if srcIdx.Unique && len(pkCols) > 0 && sameKeyColIds(srcIdx.Keys, pkCols) {
+			continue
+		}
+		var numCols []string
+		for _, k := range srcIdx.Keys {
+			if col, ok := sp.ColDefs[k.ColId]; ok && col.T.Name == ddl.Numeric {
+				numCols = append(numCols, col.Name)
+			}
+		}
+		if len(numCols) == 0 {
+			continue
+		}
+		kind := "Index"
+		if srcIdx.Unique {
+			kind = "UNIQUE index"
+		}
+		out = append(out, Issue{
+			Category: IssueDB[internal.NumericIndexNotSupported].Category,
+			Description: fmt.Sprintf("Table '%s': %s '%s' on column(s) '%s' was skipped because %s",
+				sp.Name, kind, srcIdx.Name, strings.Join(numCols, ", "), IssueDB[internal.NumericIndexNotSupported].Brief),
+		})
+	}
+	return out
+}
+
+// skippedIncompatibleFKIssues builds one warning per source foreign key on
+// tableId that was skipped because its column types are incompatible with Spanner.
+func skippedIncompatibleFKIssues(conv *internal.Conv, tableId string) []Issue {
+	sp := conv.SpSchema[tableId]
+	src := conv.SrcSchema[tableId]
+	spFkIds := make(map[string]bool, len(sp.ForeignKeys))
+	for _, fk := range sp.ForeignKeys {
+		spFkIds[fk.Id] = true
+	}
+	disabled := make(map[string]bool, len(src.DisabledForeignKeys))
+	for _, name := range src.DisabledForeignKeys {
+		disabled[name] = true
+	}
+	isPg := conv.SpDialect == constants.DIALECT_POSTGRESQL
+	printType := func(t ddl.Type) string {
+		if isPg {
+			return t.PGPrintColumnDefType(false)
+		}
+		return t.PrintColumnDefType(false)
+	}
+	var out []Issue
+	for _, srcFk := range src.ForeignKeys {
+		if spFkIds[srcFk.Id] || disabled[srcFk.Name] {
+			continue
+		}
+		parentSp, ok := conv.SpSchema[srcFk.ReferTableId]
+		if !ok || len(srcFk.ColIds) != len(srcFk.ReferColumnIds) {
+			continue
+		}
+		var reasons []string
+		for i, colId := range srcFk.ColIds {
+			refColId := srcFk.ReferColumnIds[i]
+			childCol, ok1 := sp.ColDefs[colId]
+			parentCol, ok2 := parentSp.ColDefs[refColId]
+			if !ok1 || !ok2 {
+				continue
+			}
+			if childCol.T.Name != parentCol.T.Name || childCol.T.IsArray != parentCol.T.IsArray {
+				reasons = append(reasons, fmt.Sprintf("column '%s' (%s) does not match referenced column '%s.%s' (%s)",
+					childCol.Name, printType(childCol.T), parentSp.Name, parentCol.Name, printType(parentCol.T)))
+			} else if isPg && childCol.T.Name == ddl.Numeric {
+				reasons = append(reasons, fmt.Sprintf("Spanner PostgreSQL does not support foreign keys on NUMERIC column '%s' referencing '%s.%s'",
+					childCol.Name, parentSp.Name, parentCol.Name))
+			}
+		}
+		if len(reasons) == 0 {
+			continue
+		}
+		out = append(out, Issue{
+			Category: IssueDB[internal.ForeignKeyTypeMismatch].Category,
+			Description: fmt.Sprintf("Table '%s': Foreign Key '%s' was skipped because %s",
+				sp.Name, srcFk.Name, strings.Join(reasons, "; ")),
+		})
+	}
+	return out
 }

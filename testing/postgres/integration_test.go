@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -649,4 +650,146 @@ func onlyRunForOmniTest(t *testing.T) {
 	if os.Getenv("SPANNER_EMULATOR_HOST") == "" {
 		t.Skip("Skipping tests only running against Spanner Omni.")
 	}
+}
+
+// TestIntegration_PGDUMP_NumericFKAndIndexes verifies end-to-end schema+data
+// migration for FK type reconciliation and PostgreSQL NUMERIC index handling
+// (#1430, #1446, #1464, #1466, #1478, #1486) in both GoogleSQL and PostgreSQL
+// dialects. Runs against Spanner Omni (CI) when SPANNER_EMULATOR_HOST is set,
+// or against real Cloud Spanner when SPANNER_MIGRATION_TOOL_RUN_E2E_TESTS is set.
+func TestIntegration_PGDUMP_NumericFKAndIndexes(t *testing.T) {
+	tests := []struct {
+		dialect                string
+		wantPricesIndexInDB    bool
+		wantSkippedIndexReport bool
+	}{
+		{
+			dialect:                "google_standard_sql",
+			wantPricesIndexInDB:    true,
+			wantSkippedIndexReport: false,
+		},
+		{
+			dialect:                "postgresql",
+			wantPricesIndexInDB:    false,
+			wantSkippedIndexReport: true,
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.dialect, func(t *testing.T) {
+			if os.Getenv("SPANNER_EMULATOR_HOST") == "" && os.Getenv("SPANNER_MIGRATION_TOOL_RUN_E2E_TESTS") == "" {
+				t.Skip("Skipping integration test: set SPANNER_EMULATOR_HOST (Omni) or SPANNER_MIGRATION_TOOL_RUN_E2E_TESTS=true (real Spanner).")
+			}
+			t.Parallel()
+
+			tmpdir := prepareIntegrationTest(t)
+			defer os.RemoveAll(tmpdir)
+
+			g := utils.GetUtilInfoImpl{}
+			dbName, _ := g.GetDatabaseName(constants.PGDUMP, time.Now())
+			dbURI := fmt.Sprintf("projects/%s/instances/%s/databases/%s", projectID, instanceID, dbName)
+			filePrefix := filepath.Join(tmpdir, dbName)
+			dumpFilePath := "../../test_data/postgres_numeric_fk_index.sql"
+
+			args := fmt.Sprintf("schema-and-data -prefix %s -source=postgres -target-profile='instance=%s,dbName=%s,project=%s,dialect=%s' < %s",
+				filePrefix, instanceID, dbName, projectID, tc.dialect, dumpFilePath)
+			if err := common.RunCommand(args, projectID); err != nil {
+				t.Fatal(err)
+			}
+			defer dropDatabase(t, dbURI)
+
+			checkNumericFKAndIndexResults(t, dbURI, filePrefix, tc.wantPricesIndexInDB, tc.wantSkippedIndexReport)
+		})
+	}
+}
+
+func checkNumericFKAndIndexResults(t *testing.T, dbURI, filePrefix string, wantPricesIndexInDB, wantSkippedIndexReport bool) {
+	t.Helper()
+
+	ddlResp, err := databaseAdmin.GetDatabaseDdl(ctx, &databasepb.GetDatabaseDdlRequest{Database: dbURI})
+	if err != nil {
+		t.Fatalf("failed to read Spanner database DDL: %v", err)
+	}
+	liveDDL := strings.ToLower(strings.Join(ddlResp.Statements, "\n"))
+
+	for _, want := range []string{
+		"fk_child_parent_num",
+		"fk_child_parent_int",
+		"fk_m_num_p_int",
+		"fk_g_int_m_num",
+		"fk_c_len_p_len",
+		"ix_child_pid",
+		"create unique index",
+		"u_num_code_key",
+	} {
+		assert.Contains(t, liveDDL, want, "expected %q in live Spanner DDL:\n%s", want, liveDDL)
+	}
+	if wantPricesIndexInDB {
+		assert.Contains(t, liveDDL, "ix_prices_amt", "expected ix_prices_amt in live Spanner DDL:\n%s", liveDDL)
+	} else {
+		assert.NotContains(t, liveDDL, "ix_prices_amt", "expected ix_prices_amt to be skipped in Spanner PG DDL:\n%s", liveDDL)
+	}
+
+	reportBytes, err := os.ReadFile(fmt.Sprintf("%s.report.txt", filePrefix))
+	if err != nil {
+		t.Fatalf("failed to read report file: %v", err)
+	}
+	report := strings.ReplaceAll(string(reportBytes), "\n   ", " ")
+	assert.Contains(t, strings.ToLower(report), "no unexpected conditions", "report had unexpected conditions:\n%s", report)
+	assert.Contains(t, report, "Column type was changed to match the referenced foreign key column", "expected FK alignment warning in report:\n%s", report)
+	if wantSkippedIndexReport {
+		assert.Contains(t, report, "Index 'ix_prices_amt' on column(s) 'amount' was skipped because Spanner PostgreSQL does not support indexes on NUMERIC columns", "expected skipped PG NUMERIC index warning in report:\n%s", report)
+	} else {
+		assert.NotContains(t, report, "does not support indexes on NUMERIC columns", "unexpected PG NUMERIC index skip warning in GoogleSQL report:\n%s", report)
+	}
+
+	client, err := spanner.NewClient(ctx, dbURI)
+	if err != nil {
+		t.Fatalf("failed to create spanner client: %v", err)
+	}
+	defer client.Close()
+
+	for table, wantCount := range map[string]int64{
+		"parent_num": 2,
+		"child_num":  2,
+		"u_num":      2,
+		"prices":     1,
+	} {
+		iter := client.Single().Query(ctx, spanner.Statement{SQL: fmt.Sprintf("SELECT COUNT(*) FROM %s", table)})
+		row, err := iter.Next()
+		iter.Stop()
+		if err != nil {
+			t.Fatalf("failed to count rows in %s: %v", table, err)
+		}
+		var got int64
+		if err := row.Column(0, &got); err != nil {
+			t.Fatalf("failed to parse row count for %s: %v", table, err)
+		}
+		assert.Equal(t, wantCount, got, "row count mismatch for %s", table)
+	}
+
+	iter := client.Single().Query(ctx, spanner.Statement{SQL: "SELECT mid_id FROM g_int WHERE id = 1"})
+	row, err := iter.Next()
+	iter.Stop()
+	if err != nil {
+		t.Fatalf("failed to query g_int: %v", err)
+	}
+	var midID int64
+	if err := row.Column(0, &midID); err != nil {
+		t.Fatalf("failed to parse g_int.mid_id as INT64: %v", err)
+	}
+	assert.Equal(t, int64(10), midID)
+
+	iter2 := client.Single().Query(ctx, spanner.Statement{SQL: "SELECT code FROM c_len WHERE id = 1"})
+	row2, err := iter2.Next()
+	iter2.Stop()
+	if err != nil {
+		t.Fatalf("failed to query c_len: %v", err)
+	}
+	var code string
+	if err := row2.Column(0, &code); err != nil {
+		t.Fatalf("failed to parse c_len.code: %v", err)
+	}
+	assert.Equal(t, "abc", code)
 }
