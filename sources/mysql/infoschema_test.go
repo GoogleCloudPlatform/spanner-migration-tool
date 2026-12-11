@@ -97,6 +97,17 @@ func TestProcessSchemaMYSQL(t *testing.T) {
 				{"test_ref", "abc", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
 			},
 		},
+		// test.i4 is AUTO_INCREMENT: read the increment, and test has rows.
+		{
+			query: regexp.QuoteMeta("SELECT @@GLOBAL.auto_increment_increment"),
+			cols:  []string{"@@GLOBAL.auto_increment_increment"},
+			rows:  [][]driver.Value{{"1"}},
+		},
+		{
+			query: regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM `test`.`test`)"),
+			cols:  []string{"exists"},
+			rows:  [][]driver.Value{{int64(1)}},
+		},
 		{
 			query: regexp.QuoteMeta(`SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE (TABLE_SCHEMA = 'information_schema' OR TABLE_SCHEMA = 'INFORMATION_SCHEMA') AND TABLE_NAME = 'CHECK_CONSTRAINTS';`),
 			args:  nil,
@@ -192,7 +203,7 @@ func TestProcessSchemaMYSQL(t *testing.T) {
 			"f4":  schema.Column{Name: "f4", Type: schema.Type{Name: "float", Mods: []int64{24}, ArrayBounds: []int64(nil)}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: ""},
 			"f8":  schema.Column{Name: "f8", Type: schema.Type{Name: "double", Mods: []int64{53}, ArrayBounds: []int64(nil)}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: ""},
 			"i2":  schema.Column{Name: "i2", Type: schema.Type{Name: "smallint", Mods: []int64{16}, ArrayBounds: []int64(nil)}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: ""},
-			"i4":  schema.Column{Name: "i4", Type: schema.Type{Name: "integer", Mods: []int64{32}, ArrayBounds: []int64(nil)}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: "", AutoGen: ddl.AutoGenCol{Name: constants.AUTO_INCREMENT, GenerationType: constants.AUTO_INCREMENT}},
+			"i4":  schema.Column{Name: "i4", Type: schema.Type{Name: "integer", Mods: []int64{32}, ArrayBounds: []int64(nil)}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: "", AutoGen: ddl.AutoGenCol{Name: constants.AUTO_INCREMENT, GenerationType: constants.AUTO_INCREMENT}, IdentityIncrement: "1"},
 			"i8":  schema.Column{Name: "i8", Type: schema.Type{Name: "bigint", Mods: []int64{64}, ArrayBounds: []int64(nil)}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: ""},
 			"id":  schema.Column{Name: "id", Type: schema.Type{Name: "bigint", Mods: []int64{64}, ArrayBounds: []int64(nil)}, NotNull: true, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: ""},
 			"s":   schema.Column{Name: "s", Type: schema.Type{Name: "set", Mods: []int64(nil), ArrayBounds: []int64{-1}}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: ""},
@@ -791,6 +802,83 @@ func TestGetColumnsBatch(t *testing.T) {
 	assert.Contains(t, columnsMap, "user")
 	assert.Len(t, columnsMap["cart"].ColDefs, 2)
 	assert.Len(t, columnsMap["user"].ColDefs, 1)
+}
+
+// MySQL keeps no AUTO_INCREMENT start value; the table option is the next value
+// and is only reported while the table is empty. The increment is the server's.
+func TestGetColumnsBatchAutoIncrementOptions(t *testing.T) {
+	ms := []mockSpec{
+		{
+			query: "(?is)SELECT c.table_name.+?FROM information_schema.COLUMNS.+",
+			args:  []driver.Value{"test", "empty_t", "full_t", "plain_t"},
+			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra"},
+			rows: [][]driver.Value{
+				{"empty_t", "id", "bigint", "bigint", "NO", nil, nil, 64, 0, nil, "auto_increment"},
+				{"full_t", "id", "bigint", "bigint", "NO", nil, nil, 64, 0, nil, "auto_increment"},
+				{"plain_t", "id", "bigint", "bigint", "NO", nil, nil, 64, 0, nil, nil},
+			},
+		},
+		{
+			query: regexp.QuoteMeta("SELECT @@GLOBAL.auto_increment_increment"),
+			cols:  []string{"@@GLOBAL.auto_increment_increment"},
+			rows:  [][]driver.Value{{"10"}},
+		},
+		{
+			query: regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM `test`.`empty_t`)"),
+			cols:  []string{"exists"},
+			rows:  [][]driver.Value{{int64(0)}},
+		},
+		{
+			query: regexp.QuoteMeta("SHOW CREATE TABLE `test`.`empty_t`"),
+			cols:  []string{"Table", "Create Table"},
+			rows:  [][]driver.Value{{"empty_t", "CREATE TABLE `empty_t` (\n  `id` bigint NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT=1000 DEFAULT CHARSET=utf8mb4"}},
+		},
+		{
+			query: regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM `test`.`full_t`)"),
+			cols:  []string{"exists"},
+			rows:  [][]driver.Value{{int64(1)}},
+		},
+	}
+	db := mkMockDB(t, ms)
+	isi := InfoSchemaImpl{"test", db, "migration-project-id", profiles.SourceProfile{}, profiles.TargetProfile{}}
+	conv := internal.MakeConv()
+
+	columnsMap, err := isi.GetColumnsBatch(conv, []common.SchemaAndName{{Schema: "test", Name: "empty_t"}, {Schema: "test", Name: "full_t"}, {Schema: "test", Name: "plain_t"}})
+	assert.NoError(t, err)
+	assert.Equal(t, int64(0), conv.Unexpecteds())
+	col := func(table string) schema.Column {
+		for _, c := range columnsMap[table].ColDefs {
+			return c
+		}
+		return schema.Column{}
+	}
+	assert.Equal(t, "1000", col("empty_t").IdentityNextValue)
+	assert.Equal(t, "10", col("empty_t").IdentityIncrement)
+	assert.Equal(t, "", col("full_t").IdentityNextValue)
+	assert.Equal(t, "10", col("full_t").IdentityIncrement)
+	assert.Equal(t, "", col("plain_t").IdentityNextValue)
+	assert.Equal(t, "", col("plain_t").IdentityIncrement)
+}
+
+func TestGetEmptyTableNextValueDefault(t *testing.T) {
+	ms := []mockSpec{
+		{
+			query: regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM `test`.`t`)"),
+			cols:  []string{"exists"},
+			rows:  [][]driver.Value{{int64(0)}},
+		},
+		{
+			// MySQL omits AUTO_INCREMENT while the next value is 1.
+			query: regexp.QuoteMeta("SHOW CREATE TABLE `test`.`t`"),
+			cols:  []string{"Table", "Create Table"},
+			rows:  [][]driver.Value{{"t", "CREATE TABLE `t` (\n  `id` int NOT NULL AUTO_INCREMENT COMMENT 'AUTO_INCREMENT=5',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"}},
+		},
+	}
+	db := mkMockDB(t, ms)
+	isi := InfoSchemaImpl{"test", db, "migration-project-id", profiles.SourceProfile{}, profiles.TargetProfile{}}
+	conv := internal.MakeConv()
+	assert.Equal(t, "", isi.getEmptyTableNextValue(conv, "t"))
+	assert.Equal(t, int64(0), conv.Unexpecteds())
 }
 
 func TestBuildColumn(t *testing.T) {

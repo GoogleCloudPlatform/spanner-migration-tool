@@ -333,3 +333,47 @@ func TestBuildTableReportBody_SkippedNumericIndexAndIncompatibleFK(t *testing.T)
 		assert.Empty(t, got)
 	})
 }
+
+func TestIdentityOptionsNotMigratedDescription(t *testing.T) {
+	tableId, colId := "t1", "c1"
+	conv := internal.MakeConv()
+	conv.SrcSchema[tableId] = schema.Table{Name: "orders", Id: tableId, ColIds: []string{colId}, ColDefs: map[string]schema.Column{
+		colId: {Name: "seq", Id: colId, Type: schema.Type{Name: "bigint"}, IdentitySeed: "1000", IdentityIncrement: "10"},
+	}}
+	conv.SpSchema[tableId] = ddl.CreateTable{Name: "orders", Id: tableId, ColIds: []string{colId}, ColDefs: map[string]ddl.ColumnDef{
+		colId: {Name: "seq", Id: colId, T: ddl.Type{Name: ddl.Int64}},
+	}}
+	issues := map[string][]internal.SchemaIssue{colId: {internal.IdentityOptionsNotMigrated}}
+	var descriptions []string
+	for _, body := range buildTableReportBody(conv, tableId, issues, conv.SpSchema[tableId], conv.SrcSchema[tableId], nil, nil, nil) {
+		for _, issue := range body.IssueBody {
+			descriptions = append(descriptions, issue.Description)
+		}
+	}
+	assert.Equal(t, []string{"Table 'orders': Column 'seq' is an identity column with start value 1000 and increment 10 in the source. " + IssueDB[internal.IdentityOptionsNotMigrated].Brief}, descriptions)
+}
+
+func TestIdentityColumnKind(t *testing.T) {
+	assert.Equal(t, "an AUTO_INCREMENT column", identityColumnKind(constants.MYSQL))
+	assert.Equal(t, "an identity column", identityColumnKind(constants.SQLSERVER))
+	assert.Equal(t, "an identity column", identityColumnKind(constants.POSTGRES))
+	assert.Equal(t, "an identity column", identityColumnKind(constants.ORACLE))
+}
+
+func TestIdentityOptionsText(t *testing.T) {
+	tests := []struct {
+		name string
+		col  schema.Column
+		want string
+	}{
+		{"start value and increment", schema.Column{IdentitySeed: "1000", IdentityIncrement: "10"}, "start value 1000 and increment 10"},
+		{"start value only defaults the increment to 1", schema.Column{IdentitySeed: "1000"}, "start value 1000 and increment 1"},
+		{"an unreported start value is left out", schema.Column{IdentityIncrement: "-1"}, "increment -1"},
+		{"next value for sources without a start value", schema.Column{IdentityNextValue: "1000", IdentityIncrement: "1"}, "next value 1000 and increment 1"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, identityOptionsText(tc.col))
+		})
+	}
+}

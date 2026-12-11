@@ -187,6 +187,47 @@ func (isi InfoSchemaImpl) GetTables() ([]common.SchemaAndName, error) {
 	return tables, nil
 }
 
+// identityStartRegex and identityIncrementRegex read the start value and step
+// from ALL_TAB_IDENTITY_COLS.IDENTITY_OPTIONS, such as
+// "START WITH: 1000, INCREMENT BY: 10, MAX_VALUE: 9999999999999999999999999999, ...".
+var (
+	identityStartRegex     = regexp.MustCompile(`START WITH: (-?\d+)`)
+	identityIncrementRegex = regexp.MustCompile(`INCREMENT BY: (-?\d+)`)
+)
+
+// addIdentityOptions records the start value and increment of the identity
+// columns in colDefs, which Spanner identity columns don't keep. placeholders
+// and args are the owner and table name bind values of GetColumnsBatch.
+func (isi InfoSchemaImpl) addIdentityOptions(conv *internal.Conv, placeholders []string, args []interface{}, colDefs map[string]map[string]schema.Column) {
+	q := fmt.Sprintf(`SELECT TABLE_NAME, COLUMN_NAME, IDENTITY_OPTIONS FROM ALL_TAB_IDENTITY_COLS WHERE OWNER = :1 AND TABLE_NAME IN (%s)`, strings.Join(placeholders, ","))
+	rows, err := isi.Db.Query(q, args...)
+	if err != nil {
+		conv.Unexpected(fmt.Sprintf("couldn't get identity start value and increment: %s", err))
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var tableName, colName string
+		var options sql.NullString
+		if err := rows.Scan(&tableName, &colName, &options); err != nil {
+			conv.Unexpected(fmt.Sprintf("can't scan identity column: %v", err))
+			continue
+		}
+		for colId, c := range colDefs[tableName] {
+			if c.Name != colName {
+				continue
+			}
+			if m := identityStartRegex.FindStringSubmatch(options.String); m != nil {
+				c.IdentitySeed = m[1]
+			}
+			if m := identityIncrementRegex.FindStringSubmatch(options.String); m != nil {
+				c.IdentityIncrement = m[1]
+			}
+			colDefs[tableName][colId] = c
+		}
+	}
+}
+
 // GetColumnsBatch fetches column metadata simultaneously for multiple tables via ALL_TAB_COLS.
 // It extracts the column data types, nullable bounds, character capacities, precision/scales,
 // and implicitly generated identities (such as AUTO_INCREMENT mappings for IDENTITY_COLUMN='YES').
@@ -250,6 +291,7 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 
 	colDefs := make(map[string]map[string]schema.Column)
 	colIds := make(map[string][]string)
+	hasIdentity := false
 
 	for rows.Next() {
 		var tableName, colName, dataType, isNullable, identityCol, virtualCol string
@@ -269,6 +311,7 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 				Name:           constants.AUTO_INCREMENT,
 				GenerationType: constants.AUTO_INCREMENT,
 			}
+			hasIdentity = true
 		}
 
 		c := schema.Column{
@@ -311,6 +354,10 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 		}
 		colDefs[tableName][colId] = c
 		colIds[tableName] = append(colIds[tableName], colId)
+	}
+
+	if hasIdentity {
+		isi.addIdentityOptions(conv, placeholders, args, colDefs)
 	}
 
 	result := make(map[string]common.TableColumns)

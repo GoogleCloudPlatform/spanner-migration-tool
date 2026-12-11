@@ -667,6 +667,9 @@ func finalizeTableAutoGenAndIndexes(conv *internal.Conv, toddl ToDdl, srcTable s
 				}
 			} else {
 				issues = append(issues, internal.IdentitySkipRange)
+				if hasNonDefaultIdentityOptions(srcCol) {
+					issues = append(issues, internal.IdentityOptionsNotMigrated)
+				}
 			}
 		}
 		if len(issues) > 0 {
@@ -796,6 +799,14 @@ func convertTableForeignKeys(conv *internal.Conv, srcTable schema.Table, isResto
 		removeAllTableLevelIssue(conv, srcTable.Id, internal.ForeignKeyTypeMismatch)
 	}
 	return pending
+}
+
+// hasNonDefaultIdentityOptions reports whether the source identity column has a
+// start value, next value or increment other than 1, which Spanner identity
+// columns don't keep.
+func hasNonDefaultIdentityOptions(srcCol schema.Column) bool {
+	isDefault := func(v string) bool { return v == "" || v == "1" }
+	return !isDefault(srcCol.IdentitySeed) || !isDefault(srcCol.IdentityNextValue) || !isDefault(srcCol.IdentityIncrement)
 }
 
 // addIdentityPrimaryKey handles an identity column that is part of the primary key
@@ -987,7 +998,7 @@ func cvtIndexes(conv *internal.Conv, tableId string, srcIndexes []schema.Index, 
 	var spIndexes []ddl.CreateIndex
 	for _, srcIndex := range srcIndexes {
 		spIndex := CvtIndexHelper(conv, tableId, srcIndex, spColIds, spColDef)
-		if (!reflect.DeepEqual(spIndex, ddl.CreateIndex{})) {
+		if !reflect.DeepEqual(spIndex, ddl.CreateIndex{}) {
 			spIndexes = append(spIndexes, spIndex)
 		}
 	}
