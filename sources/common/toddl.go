@@ -472,6 +472,9 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDLHelper(conv *internal.Conv, tod
 					}
 				} else {
 					issues = append(issues, internal.IdentitySkipRange)
+					if hasNonDefaultIdentityOptions(srcCol) {
+						issues = append(issues, internal.IdentityOptionsNotMigrated)
+					}
 				}
 			}
 		}
@@ -538,6 +541,13 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDLHelper(conv *internal.Conv, tod
 		Id:               srcTable.Id,
 	}
 	return nil
+}
+
+// hasNonDefaultIdentityOptions reports whether the source identity column has a
+// seed or increment other than 1, which Spanner identity columns don't keep.
+func hasNonDefaultIdentityOptions(srcCol schema.Column) bool {
+	isDefault := func(v string) bool { return v == "" || v == "1" }
+	return !isDefault(srcCol.IdentitySeed) || !isDefault(srcCol.IdentityIncrement)
 }
 
 // addIdentityPrimaryKey handles an identity column that is part of the primary key

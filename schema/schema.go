@@ -63,6 +63,10 @@ type Column struct {
 	AutoGen         ddl.AutoGenCol
 	DefaultValue    ddl.DefaultValue
 	GeneratedColumn ddl.GeneratedColumn
+	// IdentitySeed and IdentityIncrement are the source's identity start value
+	// and step, when the source reports them (SQL Server).
+	IdentitySeed      string `json:",omitempty"`
+	IdentityIncrement string `json:",omitempty"`
 }
 
 // ForeignKey represents a foreign key.

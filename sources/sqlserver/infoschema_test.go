@@ -181,6 +181,12 @@ func TestProcessSchema(t *testing.T) {
 				{"Xml", "xml", "YES", nil, -1, nil, nil, 0},
 			},
 		},
+		{
+			query: "SELECT (.+) FROM sys.identity_columns (.+)",
+			args:  []driver.Value{"dbo", "test"},
+			cols:  []string{"name", "seed_value", "increment_value"},
+			rows:  [][]driver.Value{{"Id", "1000", "10"}},
+		},
 		// db call to fetch index happens after fetching of column
 		{
 			query: "SELECT (.+) FROM sys.indexes (.+)",
@@ -482,6 +488,12 @@ func TestProcessSchema(t *testing.T) {
 	assert.Equal(t, nil, err)
 	assert.Equal(t, len(conv.SchemaIssues[cartTableId].ColumnLevelIssues), 2)
 	assert.Equal(t, 20, len(conv.SchemaIssues[testTableId].ColumnLevelIssues))
+	// The identity column's seed and increment are read and reported.
+	idColId, err := internal.GetColIdFromSpName(conv.SpSchema[testTableId].ColDefs, "Id")
+	assert.Equal(t, nil, err)
+	assert.Equal(t, "1000", conv.SrcSchema[testTableId].ColDefs[idColId].IdentitySeed)
+	assert.Equal(t, "10", conv.SrcSchema[testTableId].ColDefs[idColId].IdentityIncrement)
+	assert.Contains(t, conv.SchemaIssues[testTableId].ColumnLevelIssues[idColId], internal.IdentityOptionsNotMigrated)
 	assert.Equal(t, int64(0), conv.Unexpecteds())
 
 }
