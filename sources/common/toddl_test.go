@@ -1101,7 +1101,45 @@ func TestSchemaToSpannerDDLHelper_IdentityColumnType(t *testing.T) {
 		expectedAuto   ddl.AutoGenCol
 		expectedIssues []internal.SchemaIssue
 		expectNewPk    bool
+		seed, incr     string
 	}{
+		{
+			name:           "INT64 identity with a seed and increment other than 1 gets a warning",
+			mappedType:     ddl.Type{Name: ddl.Int64},
+			autoGen:        identity,
+			expectedAuto:   *identity,
+			seed:           "1000",
+			incr:           "10",
+			expectedIssues: []internal.SchemaIssue{internal.IdentitySkipRange, internal.IdentityOptionsNotMigrated},
+		},
+		{
+			name:           "INT64 identity with seed 1 and increment 1 gets no warning",
+			mappedType:     ddl.Type{Name: ddl.Int64},
+			autoGen:        identity,
+			expectedAuto:   *identity,
+			seed:           "1",
+			incr:           "1",
+			expectedIssues: []internal.SchemaIssue{internal.IdentitySkipRange},
+		},
+		{
+			name:           "INT64 identity with only a non-default increment gets a warning",
+			mappedType:     ddl.Type{Name: ddl.Int64},
+			autoGen:        identity,
+			expectedAuto:   *identity,
+			seed:           "1",
+			incr:           "-1",
+			expectedIssues: []internal.SchemaIssue{internal.IdentitySkipRange, internal.IdentityOptionsNotMigrated},
+		},
+		{
+			name:           "NUMERIC identity with a seed only reports that the identity is lost",
+			primaryKeys:    []schema.Key{{ColId: "c2"}},
+			mappedType:     ddl.Type{Name: ddl.Numeric},
+			autoGen:        identity,
+			expectedAuto:   ddl.AutoGenCol{},
+			seed:           "1000",
+			incr:           "10",
+			expectedIssues: []internal.SchemaIssue{internal.IdentityTypeNotSupported},
+		},
 		{
 			name:           "INT64 identity primary key is unchanged",
 			primaryKeys:    []schema.Key{{ColId: "c1"}},
@@ -1163,7 +1201,7 @@ func TestSchemaToSpannerDDLHelper_IdentityColumnType(t *testing.T) {
 				ColIds:      []string{"c1", "c2"},
 				PrimaryKeys: tc.primaryKeys,
 				ColDefs: map[string]schema.Column{
-					"c1": {Name: "ID", Id: "c1", NotNull: true, Type: schema.Type{Name: "NUMBER"}, AutoGen: srcAutoGen},
+					"c1": {Name: "ID", Id: "c1", NotNull: true, Type: schema.Type{Name: "NUMBER"}, AutoGen: srcAutoGen, IdentitySeed: tc.seed, IdentityIncrement: tc.incr},
 					"c2": {Name: "synth_id", Id: "c2", NotNull: true, Type: schema.Type{Name: "VARCHAR2"}},
 				},
 			}

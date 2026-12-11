@@ -626,6 +626,7 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 	defer cols.Close()
 	colDefs := make(map[string]schema.Column)
 	var colIds []string
+	identityColIds := make(map[string]string) // column name -> column id
 	var colName, dataType string
 	var isNullable string
 	var colDefault sql.NullString
@@ -706,8 +707,56 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 		}
 		colDefs[colId] = c
 		colIds = append(colIds, colId)
+		if colAutoGen.GenerationType == constants.IDENTITY {
+			identityColIds[colName] = colId
+		}
+	}
+	if len(identityColIds) > 0 {
+		for name, opts := range isi.getIdentityOptions(conv, table) {
+			if colId, ok := identityColIds[name]; ok {
+				c := colDefs[colId]
+				c.IdentitySeed, c.IdentityIncrement = opts.seed, opts.increment
+				colDefs[colId] = c
+			}
+		}
 	}
 	return colDefs, colIds, nil
+}
+
+// sqlServerIdentityOptions holds the seed and increment of an identity column.
+type sqlServerIdentityOptions struct {
+	seed, increment string
+}
+
+// getIdentityOptions returns the seed and increment of the table's identity
+// column, by column name. Spanner identity columns have no increment and
+// generate bit-reversed values, so these are only reported, not migrated.
+func (isi InfoSchemaImpl) getIdentityOptions(conv *internal.Conv, table common.SchemaAndName) map[string]sqlServerIdentityOptions {
+	res := make(map[string]sqlServerIdentityOptions)
+	q := `
+		SELECT
+			name,
+			CAST(seed_value AS VARCHAR(40)),
+			CAST(increment_value AS VARCHAR(40))
+		FROM sys.identity_columns
+		WHERE object_id = OBJECT_ID(QUOTENAME(@p1) + '.' + QUOTENAME(@p2));
+	`
+	rows, err := isi.Db.Query(q, table.Schema, table.Name)
+	if err != nil {
+		conv.Unexpected(fmt.Sprintf("couldn't get identity seed and increment for table %s.%s: %s", table.Schema, table.Name, err))
+		return res
+	}
+	defer rows.Close()
+	var name string
+	var seed, increment sql.NullString
+	for rows.Next() {
+		if err := rows.Scan(&name, &seed, &increment); err != nil {
+			conv.Unexpected(fmt.Sprintf("can't scan identity column: %v", err))
+			continue
+		}
+		res[name] = sqlServerIdentityOptions{seed: seed.String, increment: increment.String}
+	}
+	return res
 }
 
 func (isi InfoSchemaImpl) getComputedColumns(conv *internal.Conv, table common.SchemaAndName) map[string]sqlServerComputedCol {

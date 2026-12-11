@@ -152,3 +152,22 @@ func TestBatchedIssuesCapColumnList(t *testing.T) {
 	expected := []string{"Table 'events': Some columns will consume more storage in Spanner: columns 'c00', 'c01', 'c02', 'c03', 'c04', 'c05', 'c06', 'c07', 'c08', 'c09' and 2 more of type int are mapped to int64"}
 	assert.Equal(t, expected, batchedIssueDescriptions(cols))
 }
+
+func TestIdentityOptionsNotMigratedDescription(t *testing.T) {
+	tableId, colId := "t1", "c1"
+	conv := internal.MakeConv()
+	conv.SrcSchema[tableId] = schema.Table{Name: "orders", Id: tableId, ColIds: []string{colId}, ColDefs: map[string]schema.Column{
+		colId: {Name: "seq", Id: colId, Type: schema.Type{Name: "bigint"}, IdentitySeed: "1000", IdentityIncrement: "10"},
+	}}
+	conv.SpSchema[tableId] = ddl.CreateTable{Name: "orders", Id: tableId, ColIds: []string{colId}, ColDefs: map[string]ddl.ColumnDef{
+		colId: {Name: "seq", Id: colId, T: ddl.Type{Name: ddl.Int64}},
+	}}
+	issues := map[string][]internal.SchemaIssue{colId: {internal.IdentityOptionsNotMigrated}}
+	var descriptions []string
+	for _, body := range buildTableReportBody(conv, tableId, issues, conv.SpSchema[tableId], conv.SrcSchema[tableId], nil, nil, nil) {
+		for _, issue := range body.IssueBody {
+			descriptions = append(descriptions, issue.Description)
+		}
+	}
+	assert.Equal(t, []string{"Table 'orders': Column 'seq' is an identity column with seed 1000 and increment 10 in the source. " + IssueDB[internal.IdentityOptionsNotMigrated].Brief}, descriptions)
+}

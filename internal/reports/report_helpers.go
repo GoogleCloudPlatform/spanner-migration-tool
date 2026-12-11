@@ -554,6 +554,13 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 						Description: fmt.Sprintf("Column '%s' has been converted to an identity column in table '%s'. %s", spColName, conv.SpSchema[tableId].Name, IssueDB[i].Brief),
 					}
 					l = append(l, toAppend)
+				case internal.IdentityOptionsNotMigrated:
+					srcCol := conv.SrcSchema[tableId].ColDefs[colId]
+					toAppend := Issue{
+						Category:    IssueDB[i].Category,
+						Description: fmt.Sprintf("Table '%s': Column '%s' is an identity column with seed %s and increment %s in the source. %s", conv.SpSchema[tableId].Name, spColName, valueOrDefault(srcCol.IdentitySeed), valueOrDefault(srcCol.IdentityIncrement), IssueDB[i].Brief),
+					}
+					l = append(l, toAppend)
 				case internal.IdentityTypeNotSupported:
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
@@ -956,6 +963,8 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.InheritedTable:               {Brief: "Inherited table automatically flattened into a standalone table", Severity: note, Category: "INHERITED_TABLE"},
 	internal.NonPublicTable:               {Brief: "Tables outside the 'public' schema are ignored", Severity: warning, Category: "NON_PUBLIC_TABLE_IGNORED"},
 	internal.NonPublicSchemaRef:           {Brief: "References to tables outside the 'public' schema are ignored", Severity: note, Category: "NON_PUBLIC_SCHEMA_REFERENCE"},
+	internal.IdentityOptionsNotMigrated: {Brief: "Spanner identity columns generate bit-reversed values and have no increment, so the seed and increment were not migrated, and values generated in Spanner don't continue the source's sequence", Severity: warning, Category: "IDENTITY_OPTIONS_NOT_MIGRATED",
+		CategoryDescription: "Identity seed and increment were not migrated"},
 	internal.IdentityTypeNotSupported: {Brief: "Spanner identity columns must be INT64, so the identity was not migrated. To keep it, change the column type to INT64 and set Auto-Generation to IDENTITY", Severity: warning, Category: "IDENTITY_TYPE_NOT_SUPPORTED",
 		CategoryDescription: "Identity column type is not INT64, identity was not migrated"},
 	internal.IdentityPrimaryKeyAdded: {Brief: "column was added as the INT64 identity primary key because the source identity primary key column is not INT64. The source primary key columns are kept, with a unique index", Severity: warning, Category: "IDENTITY_PRIMARY_KEY_ADDED",
@@ -1345,4 +1354,13 @@ func nameCollisionIssue(objectLabel, srcName, spName, tableName, clashKind, clas
 		Category:    IssueDB[internal.NameCollision].Category,
 		Description: desc,
 	}
+}
+
+// valueOrDefault returns an identity seed or increment for the report; an empty
+// value means the source didn't report it, and the default is 1.
+func valueOrDefault(v string) string {
+	if v == "" {
+		return "1"
+	}
+	return v
 }
