@@ -881,6 +881,21 @@ func TestPGPrintAutoGenCol(t *testing.T) {
 	}
 }
 
+// The column default must refer to the sequence the same way CREATE SEQUENCE
+// declares it, otherwise PostgreSQL folds a mixed-case name to lowercase.
+func TestPrintAutoGenColSequenceProtectIds(t *testing.T) {
+	agc := AutoGenCol{Name: "items_Seq", GenerationType: constants.SEQUENCE}
+	seq := Sequence{Name: "items_Seq"}
+
+	pg := Config{SpDialect: constants.DIALECT_POSTGRESQL, ProtectIds: true}
+	assert.Equal(t, `CREATE SEQUENCE "items_Seq"`, seq.PGPrintSequence(pg))
+	assert.Equal(t, ` DEFAULT NEXTVAL('"items_Seq"')`, agc.PGPrintAutoGenCol(pg, Type{Name: Int64}))
+
+	gsql := Config{SpDialect: constants.DIALECT_GOOGLESQL, ProtectIds: true}
+	assert.Equal(t, "CREATE SEQUENCE `items_Seq`", seq.PrintSequence(gsql))
+	assert.Equal(t, " DEFAULT (GET_NEXT_SEQUENCE_VALUE(SEQUENCE `items_Seq`))", agc.PrintAutoGenCol(gsql, Type{Name: Int64}))
+}
+
 func TestPGPrintIdentityCol(t *testing.T) {
 	tests := []struct {
 		agc      AutoGenCol
