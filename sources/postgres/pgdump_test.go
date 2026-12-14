@@ -2725,3 +2725,26 @@ func TestGetInheritedTableNames(t *testing.T) {
 	assert.Equal(t, map[string][]string{"child": {"archive.p1"}}, conv.NonPublicRefs)
 	assert.Len(t, conv.Stats.Unexpected, 2, "the non-RangeVar node and the unnamed relation are reported")
 }
+
+func TestProcessPgDump_Collation(t *testing.T) {
+	conv, _ := runProcessPgDump("CREATE TABLE public.t (\n" +
+		"    id bigint NOT NULL,\n" +
+		"    name_de text COLLATE pg_catalog.\"de-DE-x-icu\",\n" +
+		"    name_us character varying(50) COLLATE pg_catalog.\"en_US\",\n" +
+		"    note text,\n" +
+		"    code_c text COLLATE pg_catalog.\"C\",\n" +
+		"    code_posix text COLLATE pg_catalog.\"POSIX\",\n" +
+		"    code_default text COLLATE pg_catalog.\"default\"\n" +
+		");\n")
+
+	tableId, err := internal.GetTableIdFromSrcName(conv.SrcSchema, "t")
+	assert.NoError(t, err)
+	srcTable := conv.SrcSchema[tableId]
+	want := map[string]string{"id": "", "name_de": "de-DE-x-icu", "name_us": "en_US", "note": "", "code_c": "", "code_posix": "", "code_default": ""}
+	for name, w := range want {
+		colId := srcTable.ColNameIdMap[name]
+		assert.Equal(t, w, srcTable.ColDefs[colId].Collation, name)
+		issues := conv.SchemaIssues[tableId].ColumnLevelIssues[colId]
+		assert.Equal(t, w != "", slices.Contains(issues, internal.CollationNotMigrated), "column %s: issues=%v", name, issues)
+	}
+}

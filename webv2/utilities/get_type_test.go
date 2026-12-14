@@ -126,6 +126,17 @@ func TestGetType(t *testing.T) {
 			wantErr:    false,
 			wantIssues: []internal.SchemaIssue{internal.Widened, internal.DefaultValue, internal.AutoIncrement},
 		},
+		{
+			name:       "SQL Server collated column keeps collation issue after type change",
+			driver:     constants.SQLSERVER,
+			source:     constants.SQLSERVER,
+			dialect:    constants.DIALECT_GOOGLESQL,
+			srcCol:     schema.Column{Name: "col1", Type: schema.Type{Name: "nvarchar", Mods: []int64{50}}, Collation: "Latin1_General_CS_AS"},
+			newType:    ddl.Bytes,
+			wantType:   ddl.Type{Name: ddl.Bytes, Len: 50},
+			wantErr:    false,
+			wantIssues: []internal.SchemaIssue{internal.CollationNotMigrated},
+		},
 	}
 
 	for _, tc := range testCases {

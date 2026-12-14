@@ -348,8 +348,10 @@ func (isi InfoSchemaImpl) GetInheritedTables(conv *internal.Conv) (map[string][]
 // GetColumns returns a list of Column objects and names
 func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAndName, constraints map[string][]string, primaryKeys []string) (map[string]schema.Column, []string, error) {
 	// is_generated and generation_expression exist on every PostgreSQL version;
-	// before 12 they are always NEVER and NULL.
-	q := `SELECT c.column_name, c.data_type, e.data_type, c.is_nullable, c.column_default, c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.is_generated, c.generation_expression
+	// before 12 they are always NEVER and NULL. collation_name is the collation
+	// of a column declared with a collation other than the database default
+	// (e.g. COLLATE "de-DE-x-icu"), and NULL otherwise.
+	q := `SELECT c.column_name, c.data_type, e.data_type, c.is_nullable, c.column_default, c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.is_generated, c.generation_expression, c.collation_name
               FROM information_schema.COLUMNS c LEFT JOIN information_schema.element_types e
                  ON ((c.table_catalog, c.table_schema, c.table_name, 'TABLE', c.dtd_identifier)
                      = (e.object_catalog, e.object_schema, e.object_name, e.object_type, e.collection_type_identifier))
@@ -365,10 +367,10 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 	colDefs := make(map[string]schema.Column)
 	var colIds []string
 	var colName, dataType, isNullable string
-	var colDefault, elementDataType, isGenerated, generationExpression sql.NullString
+	var colDefault, elementDataType, isGenerated, generationExpression, collation sql.NullString
 	var charMaxLen, numericPrecision, numericScale sql.NullInt64
 	for cols.Next() {
-		err := cols.Scan(&colName, &dataType, &elementDataType, &isNullable, &colDefault, &charMaxLen, &numericPrecision, &numericScale, &isGenerated, &generationExpression)
+		err := cols.Scan(&colName, &dataType, &elementDataType, &isNullable, &colDefault, &charMaxLen, &numericPrecision, &numericScale, &isGenerated, &generationExpression, &collation)
 		if err != nil {
 			conv.Unexpected(fmt.Sprintf("Can't scan: %v", err))
 			continue
@@ -425,6 +427,7 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 			AutoGen:         toAutoGen(isSerialColumn || isIdentityColumn),
 			DefaultValue:    defaultVal,
 			GeneratedColumn: generatedCol,
+			Collation:       nonByteOrderCollation(collation.String),
 		}
 		colDefs[colId] = c
 		colIds = append(colIds, colId)
@@ -1059,4 +1062,17 @@ func (isi InfoSchemaImpl) PartitionParent(schema string, table string) (string, 
 		return "", "", false
 	}
 	return parentSchema, parentTable, true
+}
+
+// nonByteOrderCollation returns a column collation if it compares values
+// differently from Spanner, which compares strings by their bytes, and ""
+// otherwise. The C and POSIX collations compare by bytes, and "default" is the
+// database default; any other collation, such as "de-DE-x-icu" or "en_US",
+// does not compare by bytes.
+func nonByteOrderCollation(collation string) string {
+	switch collation {
+	case "", "default", "C", "POSIX":
+		return ""
+	}
+	return collation
 }

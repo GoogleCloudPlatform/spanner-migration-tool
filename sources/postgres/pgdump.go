@@ -589,7 +589,15 @@ func processColumn(conv *internal.Conv, n *pg_query.ColumnDef, table string) (st
 		Mods:        mods,
 		ArrayBounds: getArrayBounds(conv, n.TypeName.ArrayBounds)}
 	autoGen := getAutoGenFromTypeName(tid)
-	return name, schema.Column{Name: name, Type: ty, AutoGen: autoGen}, analyzeColDefConstraints(conv, printNodeType(n), table, n.Constraints, name), nil
+	// pg_dump writes COLLATE only for a column declared with a collation other
+	// than the database default, e.g. COLLATE pg_catalog."de-DE-x-icu".
+	var collation string
+	if cc := n.GetCollClause(); cc != nil && len(cc.Collname) > 0 {
+		if s, err := getString(cc.Collname[len(cc.Collname)-1]); err == nil {
+			collation = nonByteOrderCollation(s)
+		}
+	}
+	return name, schema.Column{Name: name, Type: ty, AutoGen: autoGen, Collation: collation}, analyzeColDefConstraints(conv, printNodeType(n), table, n.Constraints, name), nil
 }
 
 func getAutoGenFromTypeName(typeName string) ddl.AutoGenCol {
