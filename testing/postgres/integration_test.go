@@ -658,6 +658,11 @@ func onlyRunForOmniTest(t *testing.T) {
 // dialects. Runs against Spanner Omni (CI) when SPANNER_EMULATOR_HOST is set,
 // or against real Cloud Spanner when SPANNER_MIGRATION_TOOL_RUN_E2E_TESTS is set.
 func TestIntegration_PGDUMP_NumericFKAndIndexes(t *testing.T) {
+	if os.Getenv("SPANNER_EMULATOR_HOST") == "" && os.Getenv("SPANNER_MIGRATION_TOOL_RUN_E2E_TESTS") == "" {
+		t.Skip("Skipping integration test: set SPANNER_EMULATOR_HOST (Omni) or SPANNER_MIGRATION_TOOL_RUN_E2E_TESTS=true (real Spanner).")
+	}
+	t.Parallel()
+
 	tests := []struct {
 		dialect                string
 		wantPricesIndexInDB    bool
@@ -678,9 +683,6 @@ func TestIntegration_PGDUMP_NumericFKAndIndexes(t *testing.T) {
 	for _, tc := range tests {
 		tc := tc
 		t.Run(tc.dialect, func(t *testing.T) {
-			if os.Getenv("SPANNER_EMULATOR_HOST") == "" && os.Getenv("SPANNER_MIGRATION_TOOL_RUN_E2E_TESTS") == "" {
-				t.Skip("Skipping integration test: set SPANNER_EMULATOR_HOST (Omni) or SPANNER_MIGRATION_TOOL_RUN_E2E_TESTS=true (real Spanner).")
-			}
 			t.Parallel()
 
 			tmpdir := prepareIntegrationTest(t)
