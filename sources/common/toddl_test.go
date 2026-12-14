@@ -17,6 +17,7 @@ package common
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -1900,4 +1901,107 @@ func TestSchemaToSpannerDDLHelper_ForeignKeyAndCheckConstraintStates(t *testing.
 		internal.ForeignKeyOnDelete,
 		internal.ForeignKeyDeferrableNotSupported,
 	}, conv.SchemaIssues["t2"].TableLevelIssues)
+}
+
+func TestSchemaToSpannerDDL_IndexKeyColumnLimit(t *testing.T) {
+	// wideIdxTable returns a table with primary key columns pk1..pkN (none if
+	// numPkCols is 0) and columns c1..c16, and an index on keyCols. Column ids
+	// are the names prefixed with "id_", so that they can't collide with the
+	// id of a synthetic primary key column.
+	wideIdxTable := func(numPkCols int, keyCols ...string) schema.Table {
+		table := schema.Table{Name: "wide_idx", Id: "t1", ColDefs: map[string]schema.Column{}}
+		var names []string
+		for i := 1; i <= numPkCols; i++ {
+			names = append(names, fmt.Sprintf("pk%d", i))
+			table.PrimaryKeys = append(table.PrimaryKeys, schema.Key{ColId: fmt.Sprintf("id_pk%d", i), Order: i})
+		}
+		for i := 1; i <= 16; i++ {
+			names = append(names, fmt.Sprintf("c%d", i))
+		}
+		for _, name := range names {
+			table.ColIds = append(table.ColIds, "id_"+name)
+			table.ColDefs["id_"+name] = schema.Column{Name: name, Id: "id_" + name, Type: schema.Type{Name: "INT"}}
+		}
+		idx := schema.Index{Name: "wide_idx_ix", Id: "i1"}
+		for i, col := range keyCols {
+			idx.Keys = append(idx.Keys, schema.Key{ColId: "id_" + col, Order: i + 1})
+		}
+		table.Indexes = []schema.Index{idx}
+		return table
+	}
+	cols := func(from, to int) []string {
+		var l []string
+		for i := from; i <= to; i++ {
+			l = append(l, fmt.Sprintf("c%d", i))
+		}
+		return l
+	}
+	skipped := func(keys int) map[string]int64 {
+		return map[string]int64{fmt.Sprintf("Skipping index wide_idx_ix on table wide_idx: its key has %d columns, counting the primary key columns that Spanner adds to the index key, but Spanner allows at most 16", keys): 1}
+	}
+	tests := []struct {
+		name               string
+		srcTable           schema.Table
+		expectIndex        bool
+		expectedUnexpected map[string]int64
+	}{
+		{
+			name:        "15 columns and a 1-column primary key",
+			srcTable:    wideIdxTable(1, cols(1, 15)...),
+			expectIndex: true,
+		},
+		{
+			name:               "16 columns and a 1-column primary key",
+			srcTable:           wideIdxTable(1, cols(1, 16)...),
+			expectedUnexpected: skipped(17),
+		},
+		{
+			name:        "primary key column and 15 columns",
+			srcTable:    wideIdxTable(1, append([]string{"pk1"}, cols(1, 15)...)...),
+			expectIndex: true,
+		},
+		{
+			name:               "primary key column and 16 columns",
+			srcTable:           wideIdxTable(1, append([]string{"pk1"}, cols(1, 16)...)...),
+			expectedUnexpected: skipped(17),
+		},
+		{
+			name:        "14 columns and a 2-column primary key",
+			srcTable:    wideIdxTable(2, cols(1, 14)...),
+			expectIndex: true,
+		},
+		{
+			name:               "15 columns and a 2-column primary key",
+			srcTable:           wideIdxTable(2, cols(1, 15)...),
+			expectedUnexpected: skipped(17),
+		},
+		{
+			name:               "16 columns and a synthetic primary key",
+			srcTable:           wideIdxTable(0, cols(1, 16)...),
+			expectedUnexpected: skipped(17),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conv := internal.MakeConv()
+			conv.SetSchemaMode()
+			conv.SrcSchema[tc.srcTable.Id] = tc.srcTable
+			mockToddl := new(MockToDdl)
+			mockToddl.On("ToSpannerType", mock.Anything, "", mock.Anything, mock.Anything).Return(ddl.Type{Name: ddl.Int64}, []internal.SchemaIssue(nil))
+
+			ss := SchemaToSpannerImpl{}
+			assert.Nil(t, ss.SchemaToSpannerDDL(conv, mockToddl, internal.AdditionalSchemaAttributes{}))
+
+			if tc.expectIndex {
+				assert.Equal(t, 1, len(conv.SpSchema["t1"].Indexes))
+			} else {
+				assert.Empty(t, conv.SpSchema["t1"].Indexes)
+			}
+			if tc.expectedUnexpected == nil {
+				assert.Empty(t, conv.Stats.Unexpected)
+			} else {
+				assert.Equal(t, tc.expectedUnexpected, conv.Stats.Unexpected)
+			}
+		})
+	}
 }
