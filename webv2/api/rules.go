@@ -63,6 +63,10 @@ func ApplyRule(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid rule data", http.StatusInternalServerError)
 			return
 		}
+		if internal.IsReservedIndexName(newIdx.Name) {
+			http.Error(w, fmt.Sprintf("Following name is reserved by Spanner and cannot be used as an index name: %s", newIdx.Name), http.StatusBadRequest)
+			return
+		}
 		addedIndex, err := addIndex(newIdx)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
