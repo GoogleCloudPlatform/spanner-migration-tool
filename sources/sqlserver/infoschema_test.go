@@ -481,7 +481,11 @@ func TestProcessSchema(t *testing.T) {
 	testTableId, err := internal.GetTableIdFromSpName(conv.SpSchema, "test")
 	assert.Equal(t, nil, err)
 	assert.Equal(t, len(conv.SchemaIssues[cartTableId].ColumnLevelIssues), 2)
-	assert.Equal(t, 20, len(conv.SchemaIssues[testTableId].ColumnLevelIssues))
+	assert.Equal(t, 21, len(conv.SchemaIssues[testTableId].ColumnLevelIssues))
+	// datetimeoffset keeps the instant but not its stored offset (#1489).
+	offsetColId, err := internal.GetColIdFromSpName(conv.SpSchema[testTableId].ColDefs, "DateTimeOffset")
+	assert.Equal(t, nil, err)
+	assert.Equal(t, []internal.SchemaIssue{internal.TimestampOffsetDropped}, conv.SchemaIssues[testTableId].ColumnLevelIssues[offsetColId])
 	assert.Equal(t, int64(0), conv.Unexpecteds())
 
 }
