@@ -325,6 +325,14 @@ func (is *InfoSchemaImpl) generateSrcSchemaBatched(conv *internal.Conv, bis Batc
 			constraints := tableConstraints[t.Name]
 			fks := tableForeignKeys[t.Name]
 
+			// Apply column-level JSON constraint promotion (e.g. Oracle CLOB/VARCHAR2 CHECK (col IS JSON)).
+			for colId, colDef := range cols.ColDefs {
+				if isJSONColumnConstraint(constraints.ColumnConstraints[colDef.Name]) {
+					colDef.Type = schema.Type{Name: "JSON"}
+					cols.ColDefs[colId] = colDef
+				}
+			}
+
 			idx := indexes[t.Name]
 
 			tableObj := BuildSchemaTable(t, name, cols.ColDefs, cols.ColIds, constraints.PrimaryKeys, constraints.CheckConstraints, idx.Indexes, fks.ForeignKeys, partitionParent[t.Name])
@@ -345,6 +353,15 @@ func (is *InfoSchemaImpl) generateSrcSchemaBatched(conv *internal.Conv, bis Batc
 		return 0, e
 	}
 	return len(tables), nil
+}
+
+func isJSONColumnConstraint(constraints []string) bool {
+	for _, c := range constraints {
+		if c == "J" {
+			return true
+		}
+	}
+	return false
 }
 
 func (is *InfoSchemaImpl) generateSrcSchemaStandard(conv *internal.Conv, sis StandardInfoSchema, tables []SchemaAndName, numWorkers int) (int, error) {

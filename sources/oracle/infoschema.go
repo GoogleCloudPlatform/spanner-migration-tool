@@ -77,7 +77,7 @@ func getSelectQuery(srcDb string, schemaName string, tableName string, colIds []
 				// float64 and lose precision (FLOAT holds up to 38 decimal digits).
 				s = fmt.Sprintf(`TO_CHAR("%s") AS "%s"`, cn, cn)
 			case "XMLTYPE":
-				s = fmt.Sprintf(`CAST(XMLTYPE.getStringVal("%s") AS VARCHAR2(4000)) AS "%s"`, cn, cn)
+				s = fmt.Sprintf(`XMLSERIALIZE(CONTENT "%s" AS CLOB) AS "%s"`, cn, cn)
 			case "SDO_GEOMETRY":
 				s = fmt.Sprintf(`SDO_UTIL.TO_WKTGEOMETRY("%s") AS "%s"`, cn, cn)
 			case "OBJECT":
@@ -434,10 +434,24 @@ func (isi InfoSchemaImpl) GetConstraintsBatch(conv *internal.Conv, tables []comm
 			if _, ok := m[tableName]; !ok {
 				m[tableName] = make(map[string][]string)
 			}
-			if status.String != "DISABLED" && condition.Valid && strings.Contains(condition.String, "IS JSON") {
-				m[tableName][col] = append(m[tableName][col], "J")
-			}
 			m[tableName][col] = append(m[tableName][col], constraint)
+
+			if condition.Valid && isJSONCheckConstraint(condition.String, col) {
+				if status.String == "DISABLED" {
+					if _, ok := disabledCheckSeen[tableName]; !ok {
+						disabledCheckSeen[tableName] = make(map[string]bool)
+					}
+					if !disabledCheckSeen[tableName][constraintName] {
+						disabledCheckSeen[tableName][constraintName] = true
+						disabledChecks[tableName] = append(disabledChecks[tableName], constraintName)
+					}
+					continue
+				}
+				m[tableName][col] = append(m[tableName][col], "J")
+				// Mapping the column to Spanner JSON/jsonb enforces JSON validity natively;
+				// do not emit Oracle's "IS JSON" syntax as a Spanner CHECK constraint.
+				continue
+			}
 
 			if condition.Valid && !isNotNullConstraint(condition.String, col, nullable.String) {
 				if status.String == "DISABLED" {
@@ -498,6 +512,31 @@ func (isi InfoSchemaImpl) GetConstraintsBatch(conv *internal.Conv, tables []comm
 // or `EMAIL IS NOT NULL` on a nullable column.
 func isNotNullConstraint(condition, col, nullable string) bool {
 	return nullable == "N" && strings.TrimSpace(condition) == `"`+col+`" IS NOT NULL`
+}
+
+// isJSONCheckConstraint reports whether an Oracle CHECK search_condition is a
+// column-level IS JSON constraint (e.g. `col IS JSON`, `"COL" IS JSON (STRICT)`,
+// `col IS JSON FORMAT JSON WITH UNIQUE KEYS`). It rejects `IS NOT JSON` and
+// compound predicates containing AND/OR.
+func isJSONCheckConstraint(condition, col string) bool {
+	s := stripOuterParens(strings.TrimSpace(condition))
+	if s == "" {
+		return false
+	}
+	tokens := strings.Fields(strings.ToUpper(s))
+	if len(tokens) < 3 {
+		return false
+	}
+	for _, tok := range tokens {
+		if tok == "AND" || tok == "OR" {
+			return false
+		}
+	}
+	colUpper := strings.ToUpper(col)
+	if tokens[0] != colUpper && tokens[0] != `"`+colUpper+`"` {
+		return false
+	}
+	return tokens[1] == "IS" && (tokens[2] == "JSON" || strings.HasPrefix(tokens[2], "JSON("))
 }
 
 // GetForeignKeysBatch specifically pulls referential constraints by mapping R_CONSTRAINT_NAMEs

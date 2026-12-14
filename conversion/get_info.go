@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 
 	"cloud.google.com/go/cloudsqlconn"
 	ca "github.com/GoogleCloudPlatform/spanner-migration-tool/accessors/cassandra"
@@ -207,14 +206,14 @@ func (gi *GetInfoImpl) GetInfoSchema(migrationProjectId string, sourceProfile pr
 		return sqlserver.InfoSchemaImpl{DbName: dbName, Db: db}, nil
 	case constants.ORACLE:
 		db, err := sql.Open(driver, connectionConfig.(string))
-		dbName := getDbNameFromSQLConnectionStr(driver, connectionConfig.(string))
+		dbName := getOracleSchemaOwner(sourceProfile, connectionConfig.(string))
 		if err != nil {
 			return nil, profiles.SanitizeConnectionError(err)
 		}
 		if err = db.Ping(); err != nil {
 			return nil, fmt.Errorf("failed to connect to source database: %w", profiles.SanitizeConnectionError(err))
 		}
-		return oracle.InfoSchemaImpl{DbName: strings.ToUpper(dbName), Db: db, MigrationProjectId: migrationProjectId, SourceProfile: sourceProfile, TargetProfile: targetProfile}, nil
+		return oracle.InfoSchemaImpl{DbName: dbName, Db: db, MigrationProjectId: migrationProjectId, SourceProfile: sourceProfile, TargetProfile: targetProfile}, nil
 	case constants.CASSANDRA:
 		_, ksMetadata, err := ca.NewCassandraAccessor(sourceProfile)
 		if err != nil {
