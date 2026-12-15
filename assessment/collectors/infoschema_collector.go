@@ -154,13 +154,9 @@ func getInfoSchema(db *sql.DB, sourceProfile profiles.SourceProfile) (common.Inf
 			DbName: sourceProfile.Conn.Mysql.Db,
 		}, nil
 	case constants.ORACLE:
-		schemaOwner := sourceProfile.Conn.Oracle.GetSchema()
-		if schemaOwner == "" {
-			schemaOwner = sourceProfile.Conn.Oracle.Db
-		}
 		return oracle.InfoSchemaImpl{
 			Db:     db,
-			DbName: strings.ToUpper(schemaOwner),
+			DbName: strings.ToUpper(sourceProfile.Conn.Oracle.GetSchema()),
 		}, nil
 	default:
 		return nil, fmt.Errorf("driver %s not supported", driver)

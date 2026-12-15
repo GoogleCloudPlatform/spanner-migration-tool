@@ -157,7 +157,7 @@ func TestGetSelectQueryXMLType(t *testing.T) {
 		"c2": {Name: "DOC_XML", Type: schema.Type{Name: "XMLTYPE"}},
 	}
 	q := getSelectQuery("DB", "SCH", "T", []string{"c1", "c2"}, colDefs)
-	assert.Equal(t, `SELECT TO_CHAR("ID") AS "ID", XMLSERIALIZE(CONTENT "DOC_XML" AS CLOB) AS "DOC_XML" FROM "SCH"."T"`, q)
+	assert.Equal(t, `SELECT TO_CHAR("ID") AS "ID", XMLSERIALIZE(CONTENT "DOC_XML" AS CLOB NO INDENT) AS "DOC_XML" FROM "SCH"."T"`, q)
 }
 
 func TestGenerateSrcSchema(t *testing.T) {
@@ -800,36 +800,7 @@ func TestGetConstraintsBatchCheckExpressions(t *testing.T) {
 	}
 }
 
-func TestIsJSONCheckConstraint(t *testing.T) {
-	tests := []struct {
-		name      string
-		condition string
-		col       string
-		expected  bool
-	}{
-		{"unquoted uppercase", "PAYLOAD IS JSON", "PAYLOAD", true},
-		{"quoted uppercase", `"PAYLOAD" IS JSON`, "PAYLOAD", true},
-		{"lowercase", "payload is json", "PAYLOAD", true},
-		{"strict clause", `"PAYLOAD" IS JSON (STRICT)`, "PAYLOAD", true},
-		{"strict attached paren", `PAYLOAD IS JSON(STRICT)`, "PAYLOAD", true},
-		{"format and unique keys", "payload IS JSON FORMAT JSON WITH UNIQUE KEYS", "PAYLOAD", true},
-		{"parenthesized", `( "PAYLOAD" IS JSON )`, "PAYLOAD", true},
-		{"multiline whitespace", "\"PAYLOAD\"\n\tIS   JSON", "PAYLOAD", true},
-		{"is not json", `"PAYLOAD" IS NOT JSON`, "PAYLOAD", false},
-		{"compound AND", `"PAYLOAD" IS JSON AND "STATUS" = 'A'`, "PAYLOAD", false},
-		{"compound OR", `"PAYLOAD" IS JSON OR "PAYLOAD" IS NULL`, "PAYLOAD", false},
-		{"not null constraint", `"PAYLOAD" IS NOT NULL`, "PAYLOAD", false},
-		{"different column", `"OTHER" IS JSON`, "PAYLOAD", false},
-		{"empty condition", "", "PAYLOAD", false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.expected, isJSONCheckConstraint(tc.condition, tc.col))
-		})
-	}
-}
-
-func TestGenerateSrcSchemaISJSONPromotion(t *testing.T) {
+func TestGenerateSrcSchemaISJSONPreservesColumnType(t *testing.T) {
 	ms := []mockSpec{
 		{
 			query: regexp.QuoteMeta(`SELECT TABLE_NAME FROM ALL_TABLES T
@@ -985,31 +956,36 @@ func TestGenerateSrcSchemaISJSONPromotion(t *testing.T) {
 	}
 	assert.Equal(t, "JSON_DOCS", table.Name)
 
-	// Enabled IS JSON constraints promote CLOB and VARCHAR2 columns to JSON (clearing mods).
+	// IS JSON constraints must not auto-convert columns to JSON (to avoid losing
+	// lax JSON, duplicate keys, NOVALIDATE rows, or breaking indexed/PK columns).
 	payloadCol := table.ColDefs[table.ColNameIdMap["PAYLOAD"]]
-	assert.Equal(t, schema.Type{Name: "JSON"}, payloadCol.Type)
+	assert.Equal(t, schema.Type{Name: "CLOB"}, payloadCol.Type)
 	metaCol := table.ColDefs[table.ColNameIdMap["META"]]
-	assert.Equal(t, schema.Type{Name: "JSON"}, metaCol.Type)
+	assert.Equal(t, schema.Type{Name: "VARCHAR2", Mods: []int64{4000}}, metaCol.Type)
 
 	// Disabled IS JSON constraint leaves CLOB untouched and records the disabled check.
 	disabledCol := table.ColDefs[table.ColNameIdMap["DISABLED_JSON"]]
 	assert.Equal(t, "CLOB", disabledCol.Type.Name)
 	assert.Equal(t, []string{"CK_DISABLED_JSON"}, table.DisabledCheckConstraints)
 
-	// Valid non-JSON CHECK constraint is preserved; IS JSON checks are not emitted.
-	assert.Equal(t, 1, len(table.CheckConstraints))
-	assert.Equal(t, "CK_QTY_POS", table.CheckConstraints[0].Name)
-	assert.Equal(t, "(QTY > 0)", table.CheckConstraints[0].Expr)
+	// Enabled IS JSON checks flow through CheckConstraints so Spanner expression
+	// verification drops them and reports InvalidCondition alongside valid checks.
+	checksByName := map[string]string{}
+	for _, ck := range table.CheckConstraints {
+		checksByName[ck.Name] = ck.Expr
+	}
+	assert.Equal(t, 3, len(checksByName))
+	assert.Equal(t, "(payload is json)", checksByName["CK_PAYLOAD_JSON"])
+	assert.Equal(t, "(META IS JSON (STRICT))", checksByName["CK_META_JSON"])
+	assert.Equal(t, "(QTY > 0)", checksByName["CK_QTY_POS"])
 
-	// Verify promoted JSON column maps to Spanner JSON (GoogleSQL) and jsonb (PostgreSQL).
+	// Verify CLOB with IS JSON keeps its normal STRING mapping in both dialects.
 	toddl := ToDdlImpl{}
 	conv.SpDialect = constants.DIALECT_GOOGLESQL
-	spTypeGSQL, issuesGSQL := toddl.ToSpannerType(conv, "", payloadCol.Type, false)
-	assert.Equal(t, ddl.JSON, spTypeGSQL.Name)
-	assert.Empty(t, issuesGSQL)
+	spTypeGSQL, _ := toddl.ToSpannerType(conv, "", payloadCol.Type, false)
+	assert.Equal(t, ddl.String, spTypeGSQL.Name)
 
 	conv.SpDialect = constants.DIALECT_POSTGRESQL
-	spTypePG, issuesPG := toddl.ToSpannerType(conv, "", payloadCol.Type, false)
-	assert.Equal(t, ddl.JSON, spTypePG.Name)
-	assert.Empty(t, issuesPG)
+	spTypePG, _ := toddl.ToSpannerType(conv, "", payloadCol.Type, false)
+	assert.Equal(t, ddl.String, spTypePG.Name)
 }

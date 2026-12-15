@@ -177,13 +177,9 @@ func databaseConnection(w http.ResponseWriter, r *http.Request) {
 	sessionState := session.GetSessionState()
 	sessionState.SourceDB = sourceDB
 	sessionState.DbName = config.Database
-	// In Oracle, default the schema owner to the connected user unless an explicit schema is provided.
+	// schema and user is same in oracle.
 	if config.Driver == constants.ORACLE {
-		if strings.TrimSpace(config.Schema) != "" {
-			sessionState.DbName = strings.TrimSpace(config.Schema)
-		} else {
-			sessionState.DbName = config.User
-		}
+		sessionState.DbName = config.User
 	}
 	sessionState.Driver = config.Driver
 	sessionState.SessionFile = ""
@@ -364,13 +360,9 @@ func setSourceDBDetailsForDirectConnect(w http.ResponseWriter, r *http.Request) 
 	}
 
 	sessionState.DbName = config.Database
-	// In Oracle, default the schema owner to the connected user unless an explicit schema is provided.
+	// schema and user is same in oracle.
 	if config.Driver == constants.ORACLE {
-		if strings.TrimSpace(config.Schema) != "" {
-			sessionState.DbName = strings.TrimSpace(config.Schema)
-		} else {
-			sessionState.DbName = config.User
-		}
+		sessionState.DbName = config.User
 	}
 	sessionState.SessionFile = ""
 	sessionState.SourceDBConnDetails = session.SourceDBConnDetails{

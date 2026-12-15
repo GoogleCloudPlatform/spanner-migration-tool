@@ -18,7 +18,6 @@ type DriverConfig struct {
 	Host        string `json:"Host"`
 	Port        string `json:"Port"`
 	Database    string `json:"Database"`
-	Schema      string `json:"Schema,omitempty"`
 	User        string `json:"User"`
 	Password    string `json:"Password"`
 	DataCenter  string `json:"DataCenter"`
