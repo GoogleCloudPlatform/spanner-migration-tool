@@ -936,18 +936,23 @@ func TestGenerateSrcSchemaISJSONPreservesColumnType(t *testing.T) {
 			rows:  [][]driver.Value{{1}},
 		},
 		{
-			query: regexp.QuoteMeta(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, IDENTITY_COLUMN, VIRTUAL_COLUMN 
+			query: regexp.QuoteMeta(`SELECT COUNT(*) FROM all_tab_cols WHERE table_name = 'ALL_TAB_COLS' AND column_name = 'COLLATION'`),
+			cols:  []string{"COUNT"},
+			rows:  [][]driver.Value{{0}},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, IDENTITY_COLUMN, VIRTUAL_COLUMN, NULL AS COLLATION 
 		FROM ALL_TAB_COLS 
 		WHERE OWNER = :1 AND TABLE_NAME IN (:2) AND USER_GENERATED = 'YES' 
 		ORDER BY TABLE_NAME, COLUMN_ID`),
 			args: []driver.Value{"APP_SCHEMA", "JSON_DOCS"},
-			cols: []string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "NULLABLE", "DATA_DEFAULT", "COL_LENGTH", "DATA_PRECISION", "DATA_SCALE", "IDENTITY_COLUMN", "VIRTUAL_COLUMN"},
+			cols: []string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "NULLABLE", "DATA_DEFAULT", "COL_LENGTH", "DATA_PRECISION", "DATA_SCALE", "IDENTITY_COLUMN", "VIRTUAL_COLUMN", "COLLATION"},
 			rows: [][]driver.Value{
-				{"JSON_DOCS", "ID", "NUMBER", "N", nil, nil, 18, 0, "NO", "NO"},
-				{"JSON_DOCS", "PAYLOAD", "CLOB", "Y", nil, nil, nil, nil, "NO", "NO"},
-				{"JSON_DOCS", "META", "VARCHAR2", "Y", nil, 4000, nil, nil, "NO", "NO"},
-				{"JSON_DOCS", "DISABLED_JSON", "CLOB", "Y", nil, nil, nil, nil, "NO", "NO"},
-				{"JSON_DOCS", "QTY", "NUMBER", "Y", nil, nil, 10, 0, "NO", "NO"},
+				{"JSON_DOCS", "ID", "NUMBER", "N", nil, nil, 18, 0, "NO", "NO", nil},
+				{"JSON_DOCS", "PAYLOAD", "CLOB", "Y", nil, nil, nil, nil, "NO", "NO", nil},
+				{"JSON_DOCS", "META", "VARCHAR2", "Y", nil, 4000, nil, nil, "NO", "NO", nil},
+				{"JSON_DOCS", "DISABLED_JSON", "CLOB", "Y", nil, nil, nil, nil, "NO", "NO", nil},
+				{"JSON_DOCS", "QTY", "NUMBER", "Y", nil, nil, 10, 0, "NO", "NO", nil},
 			},
 		},
 		{
