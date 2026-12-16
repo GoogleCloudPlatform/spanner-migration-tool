@@ -376,11 +376,21 @@ func (spd *SourceProfileDialectImpl) NewSourceProfileConnectionSqlServer(params 
 
 
 type SourceProfileConnectionOracle struct {
-	Host            string
-	Port            string
-	User            string
-	Db              string
-	Pwd             string
+	Host   string
+	Port   string
+	User   string
+	Db     string
+	Pwd    string
+	Schema string
+}
+
+// GetSchema returns the configured Oracle schema owner, defaulting to User when
+// no explicit schema is provided.
+func (o SourceProfileConnectionOracle) GetSchema() string {
+	if o.Schema != "" {
+		return o.Schema
+	}
+	return o.User
 }
 
 func (spd *SourceProfileDialectImpl) NewSourceProfileConnectionOracle(params map[string]string, g utils.GetUtilInfoInterface) (SourceProfileConnectionOracle, error) {
@@ -390,10 +400,11 @@ func (spd *SourceProfileDialectImpl) NewSourceProfileConnectionOracle(params map
 	db, dbOk := params["dbName"]
 	port := params["port"]
 	pwd := params["password"]
+	schema := strings.TrimSpace(params["schema"])
 
 	if hostOk && userOk && dbOk {
-		// All connection params provided through source-profile. Port and password handled later.
-		ss.Host, ss.User, ss.Db, ss.Port, ss.Pwd = host, user, db, port, pwd
+		// All connection params provided through source-profile. Port, password, and schema are optional.
+		ss.Host, ss.User, ss.Db, ss.Port, ss.Pwd, ss.Schema = host, user, db, port, pwd, schema
 		// Throw error if the input entered is empty.
 		if ss.Host == "" || ss.User == "" || ss.Db == "" {
 			return ss, fmt.Errorf("found empty string for host/user/dbName. Please specify host, port, user and dbName in the source-profile")

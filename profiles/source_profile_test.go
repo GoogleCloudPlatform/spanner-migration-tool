@@ -491,14 +491,27 @@ func TestNewSourceProfileConnectionOracle(t *testing.T) {
 			params:        map[string]string{"host": "a", "user": "b", "dbName": "c", "port": "d", "password": ""},
 			errorExpected: false,
 		},
+		{
+			name:          "optional schema provided",
+			params:        map[string]string{"host": "a", "user": "mig_ro_user", "dbName": "ORCLPDB1", "port": "1521", "password": "e", "schema": "APP_SCHEMA"},
+			errorExpected: false,
+		},
 	}
 
 	for _, tc := range testCases {
 		sourceProfileDialect := SourceProfileDialectImpl{}
 		g := GetUtilInfoMock{}
 		setGetInfoMockValues(&g)
-		_, oracleErr := sourceProfileDialect.NewSourceProfileConnectionOracle(tc.params, &g)
+		conn, oracleErr := sourceProfileDialect.NewSourceProfileConnectionOracle(tc.params, &g)
 		assert.Equal(t, tc.errorExpected, oracleErr != nil, tc.name)
+		if !tc.errorExpected {
+			expectedSchema := tc.params["schema"]
+			if expectedSchema == "" {
+				expectedSchema = tc.params["user"]
+			}
+			assert.Equal(t, tc.params["schema"], conn.Schema, tc.name)
+			assert.Equal(t, expectedSchema, conn.GetSchema(), tc.name)
+		}
 	}
 }
 
