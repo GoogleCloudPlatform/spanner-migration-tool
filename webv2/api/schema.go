@@ -877,6 +877,14 @@ func RenameIndexes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check that the new names are not reserved by Spanner for indexes.
+	for _, value := range renameMap {
+		if internal.IsReservedIndexName(value) {
+			http.Error(w, fmt.Sprintf("Following name is reserved by Spanner and cannot be used as an index name: %s", value), http.StatusBadRequest)
+			return
+		}
+	}
+
 	// Check that the new names are not already used by existing tables, secondary indexes or foreign key constraints.
 	if ok, err := utilities.CanRename(newNames, table); !ok {
 		http.Error(w, err.Error(), http.StatusBadRequest)

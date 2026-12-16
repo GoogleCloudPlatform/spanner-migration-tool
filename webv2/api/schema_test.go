@@ -995,6 +995,24 @@ func TestRenameIndexes(t *testing.T) {
 			},
 		},
 		{
+			name:  "New name is reserved by Spanner",
+			table: "t1",
+			input: map[string]string{
+				"i1": "Primary_Key",
+			},
+			statusCode: http.StatusBadRequest,
+			conv: &internal.Conv{
+				SpSchema: map[string]ddl.CreateTable{
+					"t1": {
+						Indexes: []ddl.CreateIndex{{Name: "idx", Id: "i1", TableId: "t1", Unique: false, Keys: []ddl.IndexKey{{ColId: "c2", Desc: false}}}},
+					}},
+				Audit: internal.Audit{
+					MigrationType: migration.MigrationData_SCHEMA_ONLY.Enum(),
+				},
+				UsedNames: map[string]bool{"t1": true, "idx": true},
+			},
+		},
+		{
 			name:  "Given Index not available",
 			table: "t1",
 			input: map[string]string{
