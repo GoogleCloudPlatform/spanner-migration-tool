@@ -43,6 +43,7 @@ import (
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/expressions_api"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/logger"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/schema"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/spanner/ddl"
 )
@@ -92,7 +93,8 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDL(conv *internal.Conv, toddl ToD
 	}
 	tableIds := GetSortedTableIdsBySrcName(conv.SrcSchema)
 
-	// Pass 1: Convert columns, primary keys, and check constraints across all tables.
+	// Pass 1: Convert columns, primary keys, and raw check constraints across all
+	// tables without reserving table or check constraint names in conv.UsedNames.
 	var convertedTableIds []string
 	for _, tableId := range tableIds {
 		srcTable := conv.SrcSchema[tableId]
@@ -108,19 +110,32 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDL(conv *internal.Conv, toddl ToD
 	// Pass 2: Align compatible numeric (and PG NUMERIC->VARCHAR) FK column types
 	// across tables before AutoGen/identity PK finalization, indexes, and FKs.
 	dropUnverifiedChecks := ss.ExpressionVerificationAccessor == nil || conv.SpProjectId == "" || conv.SpInstanceId == ""
-	alignForeignKeyColumnTypes(conv, convertedTableIds, buildSourceFKSpecs(conv, convertedTableIds), dropUnverifiedChecks)
+	unregisteredChecks := make(map[string]bool, len(convertedTableIds))
+	for _, tid := range convertedTableIds {
+		unregisteredChecks[tid] = true
+	}
+	alignForeignKeyColumnTypes(conv, convertedTableIds, buildSourceFKSpecs(conv, convertedTableIds), dropUnverifiedChecks, unregisteredChecks)
 
-	// Pass 3: Finalize AutoGen (including addIdentityPrimaryKey on final types)
-	// and indexes, add missing/shard primary keys, then convert compatible FKs.
+	// Pass 3: Finalize each table in sorted order (table name -> AutoGen/indexes
+	// -> FKs -> check constraints) so conv.UsedNames preserves exact per-table
+	// registration order and collision suffixes, then refresh any skipped FK reasons
+	// that referenced a later-named table, and add missing/shard primary keys.
+	var pendingReasons []pendingSkippedFK
 	for _, tableId := range convertedTableIds {
-		finalizeTableAutoGenAndIndexes(conv, toddl, conv.SrcSchema[tableId])
+		srcTable := conv.SrcSchema[tableId]
+		assignTableName(conv, srcTable)
+		finalizeTableAutoGenAndIndexes(conv, toddl, srcTable)
+		pendingReasons = append(pendingReasons, convertTableForeignKeys(conv, srcTable, false, true)...)
+		finalizeTableCheckConstraints(conv, srcTable.Id)
+	}
+	for _, p := range pendingReasons {
+		if p.skippedIdx < len(conv.SkippedForeignKeys[p.tableId]) {
+			conv.SkippedForeignKeys[p.tableId][p.skippedIdx].Reasons = incompatibleFKReasons(conv, p.tableId, p.srcFk)
+		}
 	}
 	conv.AddPrimaryKeys()
 	if attributes.IsSharded {
 		conv.AddShardIdColumn()
-	}
-	for _, tableId := range convertedTableIds {
-		convertTableForeignKeys(conv, conv.SrcSchema[tableId], false, true)
 	}
 
 	if ss.DdlV != nil && conv.SpProjectId != "" && conv.SpInstanceId != "" {
@@ -391,14 +406,16 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDLHelper(conv *internal.Conv, tod
 	if !ok {
 		return nil
 	}
+	assignTableName(conv, srcTable)
 	finalizeTableAutoGenAndIndexes(conv, toddl, srcTable)
 	convertTableForeignKeys(conv, srcTable, isRestore, false)
+	finalizeTableCheckConstraints(conv, srcTable.Id)
 	return nil
 }
 
-// convertTableColumnsAndPKs executes Pass 1 for a single table: maps table and
-// column names/types, primary keys, and check constraints into conv.SpSchema
-// without converting AutoGen/identity PKs, indexes, or foreign keys yet.
+// convertTableColumnsAndPKs executes Pass 1 for a single table: maps column
+// names/types, primary keys, and raw check constraints into conv.SpSchema
+// without reserving table/index/FK/check names in conv.UsedNames yet.
 func convertTableColumnsAndPKs(conv *internal.Conv, toddl ToDdl, srcTable schema.Table, isRestore bool) (bool, error) {
 	// Skip child partitions: the parent already yields all of their rows, so
 	// converting them too would migrate the same rows twice. Restore re-enables
@@ -411,10 +428,14 @@ func convertTableColumnsAndPKs(conv *internal.Conv, toddl ToDdl, srcTable schema
 		return false, nil
 	}
 
-	spTableName, err := internal.GetSpannerTable(conv, srcTable.Id)
-	if err != nil {
+	if srcTable.Id == "" {
+		err := fmt.Errorf("bad parameter: table-id string is empty")
 		conv.Unexpected(fmt.Sprintf("Couldn't map source table %s to Spanner: %s", srcTable.Name, err))
 		return false, err
+	}
+	existingName := ""
+	if existingSp, found := conv.SpSchema[srcTable.Id]; found {
+		existingName = existingSp.Name
 	}
 	var spColIds []string
 	spColDef := make(map[string]ddl.ColumnDef)
@@ -422,12 +443,12 @@ func convertTableColumnsAndPKs(conv *internal.Conv, toddl ToDdl, srcTable schema
 	columnLevelIssues := make(map[string][]internal.SchemaIssue)
 	primaryKeys := cvtPrimaryKeys(srcTable.PrimaryKeys)
 
-	// Initialize ToSpanner mapping for this table
+	// Initialize ToSpanner mapping for this table (Name is finalized in assignTableName).
 	if conv.ToSpanner == nil {
 		conv.ToSpanner = make(map[string]internal.NameAndCols)
 	}
 	conv.ToSpanner[srcTable.Name] = internal.NameAndCols{
-		Name: spTableName,
+		Name: existingName,
 		Cols: make(map[string]string),
 	}
 
@@ -526,17 +547,67 @@ func convertTableColumnsAndPKs(conv *internal.Conv, toddl ToDdl, srcTable schema
 	delete(conv.SkippedNumericIndexes, srcTable.Id)
 	delete(conv.SkippedForeignKeys, srcTable.Id)
 
+	var rawCheckConstraints []ddl.CheckConstraint
+	for _, cc := range srcTable.CheckConstraints {
+		rawCheckConstraints = append(rawCheckConstraints, ddl.CheckConstraint{
+			Id:     cc.Id,
+			Name:   cc.Name,
+			Expr:   cc.Expr,
+			ExprId: cc.ExprId,
+		})
+	}
+
 	comment := "Spanner schema for source table " + quoteIfNeeded(srcTable.Name)
 	conv.SpSchema[srcTable.Id] = ddl.CreateTable{
-		Name:             spTableName,
+		Name:             existingName,
 		ColIds:           spColIds,
 		ColDefs:          spColDef,
 		PrimaryKeys:      primaryKeys,
-		CheckConstraints: cvtCheckConstraint(conv, srcTable.CheckConstraints),
+		CheckConstraints: rawCheckConstraints,
 		Comment:          comment,
 		Id:               srcTable.Id,
 	}
 	return true, nil
+}
+
+// assignTableName reserves and assigns the Spanner table name in conv.UsedNames
+// (matching internal.GetSpannerTable) if not already set on conv.SpSchema.
+func assignTableName(conv *internal.Conv, srcTable schema.Table) {
+	sp, ok := conv.SpSchema[srcTable.Id]
+	if !ok {
+		return
+	}
+	spTableName := sp.Name
+	if spTableName == "" {
+		spTableName = internal.GetSpannerValidName(conv, srcTable.Name)
+		if spTableName != srcTable.Name {
+			internal.VerbosePrintf("Mapping source DB table %s to Spanner table %s\n", srcTable.Name, spTableName)
+			if logger.Log != nil {
+				logger.Log.Debug(fmt.Sprintf("Mapping source DB table %s to Spanner table %s\n", srcTable.Name, spTableName))
+			}
+		}
+		sp.Name = spTableName
+		conv.SpSchema[srcTable.Id] = sp
+	}
+	if conv.ToSpanner != nil {
+		if mapping, exists := conv.ToSpanner[srcTable.Name]; exists {
+			mapping.Name = spTableName
+			conv.ToSpanner[srcTable.Name] = mapping
+		}
+	}
+}
+
+// finalizeTableCheckConstraints assigns unique Spanner check constraint names
+// in conv.UsedNames for the surviving check constraints of tableId.
+func finalizeTableCheckConstraints(conv *internal.Conv, tableId string) {
+	sp, ok := conv.SpSchema[tableId]
+	if !ok || len(sp.CheckConstraints) == 0 {
+		return
+	}
+	for i := range sp.CheckConstraints {
+		sp.CheckConstraints[i].Name = internal.ToSpannerCheckConstraintName(conv, sp.CheckConstraints[i].Name)
+	}
+	conv.SpSchema[tableId] = sp
 }
 
 // finalizeTableAutoGenAndIndexes executes Pass 3a for a single table using its
@@ -658,17 +729,26 @@ func finalizeTableAutoGenAndIndexes(conv *internal.Conv, toddl ToDdl, srcTable s
 	}
 }
 
+type pendingSkippedFK struct {
+	tableId    string
+	skippedIdx int
+	srcFk      schema.ForeignKey
+}
+
 // convertTableForeignKeys executes Pass 3b for a single table using final
 // Spanner column types. When filterIncompatible is true, type-incompatible FKs
 // are skipped before CvtForeignKeysHelper runs (so conv.UsedNames and FK
 // table-level warnings are never polluted) and recorded on conv.SkippedForeignKeys.
-func convertTableForeignKeys(conv *internal.Conv, srcTable schema.Table, isRestore, filterIncompatible bool) {
+// It returns any skipped FKs whose referenced table did not yet have its final
+// Spanner name assigned so their reason strings can be refreshed after Pass 3.
+func convertTableForeignKeys(conv *internal.Conv, srcTable schema.Table, isRestore, filterIncompatible bool) []pendingSkippedFK {
 	sp, ok := conv.SpSchema[srcTable.Id]
 	if !ok {
-		return
+		return nil
 	}
 	var spKeys []ddl.Foreignkey
 	var skipped []internal.SkippedForeignKey
+	var pending []pendingSkippedFK
 	for _, key := range srcTable.ForeignKeys {
 		if filterIncompatible {
 			if isRestore {
@@ -677,11 +757,19 @@ func convertTableForeignKeys(conv *internal.Conv, srcTable schema.Table, isResto
 				}
 			}
 			if reasons := incompatibleFKReasons(conv, srcTable.Id, key); len(reasons) > 0 {
+				skippedIdx := len(skipped)
 				skipped = append(skipped, internal.SkippedForeignKey{
 					Id:      key.Id,
 					Name:    key.Name,
 					Reasons: reasons,
 				})
+				if parentSp, exists := conv.SpSchema[key.ReferTableId]; exists && parentSp.Name == "" {
+					pending = append(pending, pendingSkippedFK{
+						tableId:    srcTable.Id,
+						skippedIdx: skippedIdx,
+						srcFk:      key,
+					})
+				}
 				continue
 			}
 		}
@@ -695,7 +783,7 @@ func convertTableForeignKeys(conv *internal.Conv, srcTable schema.Table, isResto
 	conv.SpSchema[srcTable.Id] = sp
 
 	if !filterIncompatible {
-		return
+		return nil
 	}
 	if len(skipped) > 0 {
 		if conv.SkippedForeignKeys == nil {
@@ -707,6 +795,7 @@ func convertTableForeignKeys(conv *internal.Conv, srcTable schema.Table, isResto
 		delete(conv.SkippedForeignKeys, srcTable.Id)
 		removeAllTableLevelIssue(conv, srcTable.Id, internal.ForeignKeyTypeMismatch)
 	}
+	return pending
 }
 
 // addIdentityPrimaryKey handles an identity column that is part of the primary key
@@ -916,10 +1005,13 @@ func SrcTableToSpannerDDL(conv *internal.Conv, toddl ToDdl, srcTable schema.Tabl
 
 	depTableIds := collectDependentTableIds(conv, srcTable.Id)
 	restoreFKSources := buildRestoreFKSpecs(conv, srcTable, depTableIds)
-	alignedTables, alignedFromNumeric := alignForeignKeyColumnTypes(conv, depTableIds, restoreFKSources, true)
+	unregisteredChecks := map[string]bool{srcTable.Id: true}
+	alignedTables, alignedFromNumeric := alignForeignKeyColumnTypes(conv, depTableIds, restoreFKSources, true, unregisteredChecks)
 
+	assignTableName(conv, srcTable)
 	finalizeTableAutoGenAndIndexes(conv, toddl, srcTable)
 	convertTableForeignKeys(conv, srcTable, true, true)
+	finalizeTableCheckConstraints(conv, srcTable.Id)
 
 	for _, tid := range depTableIds {
 		if tid == srcTable.Id {
@@ -1084,6 +1176,10 @@ func incompatibleFKReasons(conv *internal.Conv, tableId string, srcFk schema.For
 		return nil
 	}
 	isPg := conv.SpDialect == constants.DIALECT_POSTGRESQL
+	parentName := parentSp.Name
+	if parentName == "" {
+		parentName = conv.SrcSchema[srcFk.ReferTableId].Name
+	}
 	printType := func(t ddl.Type) string {
 		if isPg {
 			return t.PGPrintColumnDefType(false)
@@ -1103,13 +1199,13 @@ func incompatibleFKReasons(conv *internal.Conv, tableId string, srcFk schema.For
 		}
 		if childCol.T.Name != parentCol.T.Name || childCol.T.IsArray != parentCol.T.IsArray {
 			reasons = append(reasons, fmt.Sprintf("column '%s' (%s) does not match referenced column '%s.%s' (%s)",
-				childCol.Name, printType(childCol.T), parentSp.Name, parentCol.Name, printType(parentCol.T)))
+				childCol.Name, printType(childCol.T), parentName, parentCol.Name, printType(parentCol.T)))
 		} else if childCol.T.IsArray {
 			reasons = append(reasons, fmt.Sprintf("Spanner does not support foreign keys on ARRAY column '%s' (%s) referencing '%s.%s'",
-				childCol.Name, printType(childCol.T), parentSp.Name, parentCol.Name))
+				childCol.Name, printType(childCol.T), parentName, parentCol.Name))
 		} else if isPg && childCol.T.Name == ddl.Numeric {
 			reasons = append(reasons, fmt.Sprintf("Spanner PostgreSQL does not support foreign keys on NUMERIC column '%s' referencing '%s.%s'",
-				childCol.Name, parentSp.Name, parentCol.Name))
+				childCol.Name, parentName, parentCol.Name))
 		}
 	}
 	return reasons
@@ -1259,7 +1355,7 @@ func isChildOfOtherSatisfiedFK(conv *internal.Conv, tableId, colId string, exclu
 //     columns belonging to an already-satisfied FK.
 //   - A final rollback pass reverts any mutated columns that are not needed by
 //     any surviving FK, so dropped FKs never leave half-mutated columns behind.
-func alignForeignKeyColumnTypes(conv *internal.Conv, tableIds []string, fkSources map[string][]fkSpec, dropUnverifiedChecks bool) (map[string]bool, map[tableColKey]bool) {
+func alignForeignKeyColumnTypes(conv *internal.Conv, tableIds []string, fkSources map[string][]fkSpec, dropUnverifiedChecks bool, unregisteredChecks map[string]bool) (map[string]bool, map[tableColKey]bool) {
 	isPg := conv.SpDialect == constants.DIALECT_POSTGRESQL
 	origTypes := make(map[tableColKey]ddl.Type)
 	convertedFromNumeric := make(map[tableColKey]bool)
@@ -1418,7 +1514,7 @@ func alignForeignKeyColumnTypes(conv *internal.Conv, tableIds []string, fkSource
 				// numeric and STRING, but only drop unverified CHECK constraints when
 				// transitioning from numeric to non-numeric (narrowing a PG NUMERIC PK
 				// from STRING(MAX) -> INT64 restores numeric compatibility for source CHECKs).
-				handleCrossCategoryAlignmentSideEffects(conv, tid, cid, dropUnverifiedChecks && isNumericType(origT) && !isNumericType(col.T))
+				handleCrossCategoryAlignmentSideEffects(conv, tid, cid, dropUnverifiedChecks && isNumericType(origT) && !isNumericType(col.T), !unregisteredChecks[tid])
 			}
 			alignedTables[tid] = true
 			if origT.Name == ddl.Numeric && col.T.Name != ddl.Numeric {
@@ -1496,7 +1592,7 @@ func isNumericType(t ddl.Type) bool {
 // (and, when check-constraint verification will not run afterwards, drops check
 // constraints referencing the column) when FK alignment changes a column between
 // numeric (INT64/NUMERIC) and STRING.
-func handleCrossCategoryAlignmentSideEffects(conv *internal.Conv, tableId, colId string, dropUnverifiedChecks bool) {
+func handleCrossCategoryAlignmentSideEffects(conv *internal.Conv, tableId, colId string, dropUnverifiedChecks, checksInUsedNames bool) {
 	sp, ok := conv.SpSchema[tableId]
 	if !ok {
 		return
@@ -1517,7 +1613,7 @@ func handleCrossCategoryAlignmentSideEffects(conv *internal.Conv, tableId, colId
 		}
 	}
 	if dropUnverifiedChecks {
-		dropCheckConstraintsForTypeChangedColumn(conv, tableId, colId)
+		dropCheckConstraintsForTypeChangedColumn(conv, tableId, colId, checksInUsedNames)
 	}
 }
 
@@ -1526,7 +1622,7 @@ var (
 	pgCheckStringLiteralRe   = regexp.MustCompile(`[Ee]'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'`)
 )
 
-func dropCheckConstraintsForTypeChangedColumn(conv *internal.Conv, tableId, colId string) {
+func dropCheckConstraintsForTypeChangedColumn(conv *internal.Conv, tableId, colId string, checksInUsedNames bool) {
 	sp, ok := conv.SpSchema[tableId]
 	if !ok || len(sp.CheckConstraints) == 0 {
 		return
@@ -1567,7 +1663,7 @@ func dropCheckConstraintsForTypeChangedColumn(conv *internal.Conv, tableId, colI
 	var dropped []internal.InvalidCheckExp
 	for _, cc := range sp.CheckConstraints {
 		if checkExprContainsColumnName(cc.Expr, nameRe, literalRe) {
-			if cc.Name != "" {
+			if checksInUsedNames && cc.Name != "" {
 				delete(conv.UsedNames, strings.ToLower(cc.Name))
 			}
 			dropped = append(dropped, internal.InvalidCheckExp{IssueType: internal.TypeMismatch, Expression: cc.Expr})

@@ -1094,3 +1094,87 @@ func TestUserDeletedIndexAndFKNotMisreportedInReport(t *testing.T) {
 		}
 	}
 }
+
+// Per-table UsedNames registration order (table -> indexes -> FKs -> check
+// constraints) must match single-pass conversion so collision suffixes stay stable,
+// and dropping an unverified CHECK constraint during Pass 2 must not delete an
+// already-registered sequence name from conv.UsedNames.
+func TestSchemaToSpannerDDL_PreservesPerTableUsedNamesOrder(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SpDialect = constants.DIALECT_POSTGRESQL
+	conv.SetSchemaMode()
+
+	conv.SrcSequences["s1"] = ddl.Sequence{Id: "s1", Name: "chk_seq_collision"}
+	conv.SrcSchema["t1"] = schema.Table{
+		Id: "t1", Name: "a_parent", ColIds: []string{"p1"}, PrimaryKeys: []schema.Key{{ColId: "p1", Order: 1}},
+		ColDefs: map[string]schema.Column{"p1": {Id: "p1", Name: "id", NotNull: true, Type: schema.Type{Name: "NUMBER19"}}},
+		Indexes: []schema.Index{{Id: "i1", Name: "shared_idx", Keys: []schema.Key{{ColId: "p1", Order: 1}}}},
+	}
+	conv.SrcSchema["t2"] = schema.Table{
+		Id: "t2", Name: "b_child", ColIds: []string{"c1", "c2"}, PrimaryKeys: []schema.Key{{ColId: "c1", Order: 1}},
+		ColDefs: map[string]schema.Column{
+			"c1": {Id: "c1", Name: "id", NotNull: true, Type: schema.Type{Name: "INT"}},
+			"c2": {Id: "c2", Name: "pid", Type: schema.Type{Name: "NUMBER19"}},
+		},
+		Indexes: []schema.Index{{Id: "i2", Name: "fk_child_parent", Keys: []schema.Key{{ColId: "c2", Order: 1}}}},
+		ForeignKeys: []schema.ForeignKey{{
+			Id: "fk1", Name: "fk_child_parent", ColIds: []string{"c2"}, ReferTableId: "t1", ReferColumnIds: []string{"p1"},
+			OnDelete: constants.FK_NO_ACTION, OnUpdate: constants.FK_NO_ACTION,
+		}},
+		CheckConstraints: []schema.CheckConstraint{
+			{Id: "cc1", Name: "chk_seq_collision", Expr: "pid > 0"},
+		},
+	}
+	conv.SrcSchema["t3"] = schema.Table{
+		Id: "t3", Name: "c_other", ColIds: []string{"o1"}, PrimaryKeys: []schema.Key{{ColId: "o1", Order: 1}},
+		ColDefs: map[string]schema.Column{"o1": {Id: "o1", Name: "id", NotNull: true, Type: schema.Type{Name: "INT"}}},
+		Indexes: []schema.Index{{Id: "i3", Name: "shared_idx", Keys: []schema.Key{{ColId: "o1", Order: 1}}}},
+	}
+
+	ss := &SchemaToSpannerImpl{}
+	assert.NoError(t, ss.SchemaToSpannerDDL(conv, stubNumericToDdl{}, internal.AdditionalSchemaAttributes{}))
+
+	// UsedNames sequence before c_other's colliding shared_idx:
+	// 1: chk_seq_collision (sequence)
+	// 2: a_parent, 3: shared_idx (t1)
+	// 4: b_child, 5: fk_child_parent (t2 idx), 6: fk_child_parent_5 (t2 fk)
+	//    (t2's check constraint chk_seq_collision was dropped in Pass 2; sequence remains reserved)
+	// 7: c_other -> shared_idx collides with len(UsedNames)==7 -> shared_idx_7
+	assert.True(t, conv.UsedNames["chk_seq_collision"])
+	assert.Empty(t, conv.SpSchema["t2"].CheckConstraints)
+	assert.Equal(t, "fk_child_parent_5", conv.SpSchema["t2"].ForeignKeys[0].Name)
+	assert.Equal(t, "shared_idx_7", conv.SpSchema["t3"].Indexes[0].Name)
+}
+
+// When an earlier-sorted table skips an incompatible FK referencing a
+// later-sorted table whose Spanner name is modified by FixName, the skipped FK
+// reason must be refreshed to use the parent's finalized Spanner table name.
+func TestSchemaToSpannerDDL_SkippedFKRefreshesLaterNamedParentTable(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SpDialect = constants.DIALECT_GOOGLESQL
+	conv.SetSchemaMode()
+
+	conv.SrcSchema["t1"] = schema.Table{
+		Id: "t1", Name: "a_child", ColIds: []string{"c1", "c2"}, PrimaryKeys: []schema.Key{{ColId: "c1", Order: 1}},
+		ColDefs: map[string]schema.Column{
+			"c1": {Id: "c1", Name: "id", NotNull: true, Type: schema.Type{Name: "INT"}},
+			"c2": {Id: "c2", Name: "pid", Type: schema.Type{Name: "VARCHAR"}},
+		},
+		ForeignKeys: []schema.ForeignKey{{
+			Id: "fk1", Name: "fk_bad", ColIds: []string{"c2"}, ReferTableId: "t2", ReferColumnIds: []string{"p1"},
+			OnDelete: constants.FK_NO_ACTION, OnUpdate: constants.FK_NO_ACTION,
+		}},
+	}
+	conv.SrcSchema["t2"] = schema.Table{
+		Id: "t2", Name: "z_parent-1", ColIds: []string{"p1"}, PrimaryKeys: []schema.Key{{ColId: "p1", Order: 1}},
+		ColDefs: map[string]schema.Column{"p1": {Id: "p1", Name: "id", NotNull: true, Type: schema.Type{Name: "INT"}}},
+	}
+
+	ss := &SchemaToSpannerImpl{}
+	assert.NoError(t, ss.SchemaToSpannerDDL(conv, stubNumericToDdl{}, internal.AdditionalSchemaAttributes{}))
+
+	assert.Equal(t, "z_parent_1", conv.SpSchema["t2"].Name)
+	assert.Empty(t, conv.SpSchema["t1"].ForeignKeys)
+	assert.Len(t, conv.SkippedForeignKeys["t1"], 1)
+	assert.Contains(t, conv.SkippedForeignKeys["t1"][0].Reasons[0], "z_parent_1.id")
+}
