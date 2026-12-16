@@ -168,6 +168,10 @@ needed.
 XML, spatial, nonclustered columnstore, hash and full-text indexes have no Spanner equivalent
 and are skipped. The filter of a filtered index is not migrated, so the Spanner index covers
 all rows. Each of these cases is listed in the Unexpected Conditions section of the report.
+One exception: in the PostgreSQL dialect, Spanner creates every `UNIQUE` index with
+`WHERE <column> IS NOT NULL` on all of its key columns. So a `UNIQUE` index whose filter is
+only `IS NOT NULL` on all of its key columns behaves as in SQL Server, and it isn't reported,
+unless the table has no primary key (the tool can then make the index the primary key).
 Clustered and nonclustered indexes that are disabled in SQL Server are skipped and listed in
 the report for their table. Hypothetical indexes (which hold no data) are skipped.
 
