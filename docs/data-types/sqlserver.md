@@ -38,7 +38,7 @@ column shows the warning, if any, that the conversion report shows for a column 
 | `DATE` | `DATE` | `date` | |
 | `TIME` | `STRING(MAX)` | `character varying` | Spanner has no time type |
 | `DATETIME`, `DATETIME2`, `SMALLDATETIME` | `TIMESTAMP` | `timestamp with time zone` | the source type has no time zone |
-| `DATETIMEOFFSET` | `TIMESTAMP` | `timestamp with time zone` | |
+| `DATETIMEOFFSET` | `TIMESTAMP` | `timestamp with time zone` | the original offset is not kept |
 | `CHAR(n)`, `VARCHAR(n)`, `NCHAR(n)`, `NVARCHAR(n)` | `STRING(n)` | `character varying(n)` | |
 | `VARCHAR(MAX)`, `NVARCHAR(MAX)` | `STRING(2621440)` | `character varying` | possible string overflow |
 | `TEXT`, `NTEXT`, `XML` | `STRING(MAX)` | `character varying` | possible string overflow |
@@ -78,7 +78,8 @@ the report warns about the missing time zone (once per table, listing the affect
 Check how your application interprets these values.
 
 `DATETIMEOFFSET` values are migrated as the same point in time. Spanner does not store the
-offset, so the original offset of each value is not kept.
+offset, so the original offset of each value is not kept, and the report warns about this (once
+per table, listing the affected columns).
 
 Spanner has no time-of-day type, so `TIME` is mapped to `STRING(MAX)` with a warning.
 

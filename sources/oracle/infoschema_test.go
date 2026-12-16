@@ -151,6 +151,15 @@ func TestGetSelectQueryNumbersAsText(t *testing.T) {
 	assert.Equal(t, `SELECT TO_CHAR("N") AS "N", TO_CHAR("I") AS "I", TO_CHAR("F") AS "F", "BD" FROM "SCH"."T"`, q)
 }
 
+func TestGetSelectQueryXMLType(t *testing.T) {
+	colDefs := map[string]schema.Column{
+		"c1": {Name: "ID", Type: schema.Type{Name: "NUMBER", Mods: []int64{10}}},
+		"c2": {Name: "DOC_XML", Type: schema.Type{Name: "XMLTYPE"}},
+	}
+	q := getSelectQuery("DB", "SCH", "T", []string{"c1", "c2"}, colDefs)
+	assert.Equal(t, `SELECT TO_CHAR("ID") AS "ID", XMLSERIALIZE(CONTENT "DOC_XML" AS CLOB NO INDENT) AS "DOC_XML" FROM "SCH"."T"`, q)
+}
+
 func TestGenerateSrcSchema(t *testing.T) {
 	ms := []mockSpec{
 		{
@@ -892,4 +901,194 @@ func TestGetConstraintsBatchCheckExpressions(t *testing.T) {
 			assert.NotContains(t, res["ORDERS"].ColumnConstraints["DOC"], "J")
 		})
 	}
+}
+
+func TestGenerateSrcSchemaISJSONPreservesColumnType(t *testing.T) {
+	ms := []mockSpec{
+		{
+			query: regexp.QuoteMeta(`SELECT TABLE_NAME FROM ALL_TABLES T
+		WHERE OWNER = UPPER(:1)
+		AND TEMPORARY = 'N'
+		AND SECONDARY = 'N'
+		AND NESTED = 'NO'
+		AND DROPPED = 'NO'
+		AND (IOT_TYPE IS NULL OR IOT_TYPE = 'IOT')
+		AND TABLE_NAME NOT LIKE 'MLOG$\_%' ESCAPE '\'
+		AND TABLE_NAME NOT LIKE 'RUPD$\_%' ESCAPE '\'
+		AND TABLE_NAME NOT LIKE 'AQ$\_%' ESCAPE '\'
+		AND TABLE_NAME NOT LIKE 'SYS_FBA\_%' ESCAPE '\'
+		AND NOT EXISTS (
+			SELECT 1 FROM ALL_MVIEWS MV
+			WHERE MV.OWNER = T.OWNER AND MV.CONTAINER_NAME = T.TABLE_NAME
+		)
+		AND NOT EXISTS (
+			SELECT 1 FROM ALL_EXTERNAL_TABLES ET
+			WHERE ET.OWNER = T.OWNER AND ET.TABLE_NAME = T.TABLE_NAME
+		)`),
+			args: []driver.Value{"APP_SCHEMA"},
+			cols: []string{"TABLE_NAME"},
+			rows: [][]driver.Value{{"JSON_DOCS"}},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT COUNT(*) FROM all_tab_cols WHERE table_name = 'ALL_TAB_COLS' AND column_name = 'IDENTITY_COLUMN'`),
+			args:  []driver.Value{},
+			cols:  []string{"COUNT"},
+			rows:  [][]driver.Value{{1}},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, IDENTITY_COLUMN, VIRTUAL_COLUMN 
+		FROM ALL_TAB_COLS 
+		WHERE OWNER = :1 AND TABLE_NAME IN (:2) AND USER_GENERATED = 'YES' 
+		ORDER BY TABLE_NAME, COLUMN_ID`),
+			args: []driver.Value{"APP_SCHEMA", "JSON_DOCS"},
+			cols: []string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "NULLABLE", "DATA_DEFAULT", "COL_LENGTH", "DATA_PRECISION", "DATA_SCALE", "IDENTITY_COLUMN", "VIRTUAL_COLUMN"},
+			rows: [][]driver.Value{
+				{"JSON_DOCS", "ID", "NUMBER", "N", nil, nil, 18, 0, "NO", "NO"},
+				{"JSON_DOCS", "PAYLOAD", "CLOB", "Y", nil, nil, nil, nil, "NO", "NO"},
+				{"JSON_DOCS", "META", "VARCHAR2", "Y", nil, 4000, nil, nil, "NO", "NO"},
+				{"JSON_DOCS", "DISABLED_JSON", "CLOB", "Y", nil, nil, nil, nil, "NO", "NO"},
+				{"JSON_DOCS", "QTY", "NUMBER", "Y", nil, nil, 10, 0, "NO", "NO"},
+			},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT 
+			k.table_name,
+			k.column_name,
+			t.constraint_type,
+			t.search_condition,
+			t.constraint_name,
+			c.nullable,
+			t.status
+		FROM all_constraints t
+		INNER JOIN all_cons_columns k
+		ON (k.constraint_name = t.constraint_name AND k.owner = t.owner AND k.table_name = t.table_name)
+		LEFT JOIN all_tab_cols c
+		ON (c.owner = k.owner AND c.table_name = k.table_name AND c.column_name = k.column_name)
+		WHERE t.owner = :1 AND k.table_name IN (:2)
+		ORDER BY k.table_name, k.position, t.constraint_name`),
+			args: []driver.Value{"APP_SCHEMA", "JSON_DOCS"},
+			cols: []string{"table_name", "column_name", "constraint_type", "search_condition", "constraint_name", "nullable", "status"},
+			rows: [][]driver.Value{
+				{"JSON_DOCS", "ID", "P", nil, "PK_JSON_DOCS", "N", "ENABLED"},
+				{"JSON_DOCS", "PAYLOAD", "C", "payload is json", "CK_PAYLOAD_JSON", "Y", "ENABLED"},
+				{"JSON_DOCS", "META", "C", `"META" IS JSON (STRICT)`, "CK_META_JSON", "Y", "ENABLED"},
+				{"JSON_DOCS", "DISABLED_JSON", "C", `"DISABLED_JSON" IS JSON`, "CK_DISABLED_JSON", "Y", "DISABLED"},
+				{"JSON_DOCS", "QTY", "C", `"QTY" > 0`, "CK_QTY_POS", "Y", "ENABLED"},
+			},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT 
+			A.table_name,
+			B.table_name AS ref_table, 
+			A.column_name AS col_name,
+			B.column_name AS ref_col_name,
+			A.constraint_name AS name,
+			C.delete_rule,
+			C.deferrable,
+			C.status
+		FROM all_cons_columns A 
+		JOIN all_constraints C ON A.owner = C.owner AND A.constraint_name = C.constraint_name
+		JOIN all_cons_columns B ON B.owner = C.owner AND B.constraint_name = C.r_constraint_name AND B.position = A.position
+		WHERE A.owner = :1 AND A.table_name IN (:2)
+		ORDER BY A.table_name, A.constraint_name, A.position`),
+			args: []driver.Value{"APP_SCHEMA", "JSON_DOCS"},
+			cols: []string{"table_name", "ref_table", "col_name", "ref_col_name", "name", "delete_rule", "deferrable", "status"},
+			rows: [][]driver.Value{},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT 
+			IC.table_name,
+			IC.index_name,
+			IC.column_name,
+			IC.descend,
+			I.uniqueness,
+			IE.column_expression,
+			I.index_type,
+			CASE
+				WHEN I.status = 'N/A'
+					AND NOT EXISTS (SELECT 1 FROM all_ind_partitions IP WHERE IP.index_owner = I.owner AND IP.index_name = I.index_name AND IP.status = 'USABLE')
+					AND NOT EXISTS (SELECT 1 FROM all_ind_subpartitions ISP WHERE ISP.index_owner = I.owner AND ISP.index_name = I.index_name AND ISP.status = 'USABLE')
+				THEN 'UNUSABLE'
+				ELSE I.status
+			END AS status,
+			I.funcidx_status
+		FROM all_ind_columns IC 
+		LEFT JOIN all_ind_expressions IE ON IC.index_name = IE.index_name AND IC.column_position = IE.column_position AND IC.index_owner = IE.index_owner
+		LEFT JOIN all_indexes I ON IC.index_name = I.index_name AND I.owner = IC.index_owner
+		WHERE IC.index_owner = :1 AND IC.table_owner = IC.index_owner AND IC.table_name IN (:2)
+		AND NOT EXISTS (
+			SELECT 1 FROM all_nested_tables NT
+			WHERE NT.owner = IC.table_owner AND NT.parent_table_name = IC.table_name
+			AND NT.parent_table_column = IC.column_name)
+		AND NOT EXISTS (
+			SELECT 1 FROM all_constraints C
+			WHERE C.constraint_type = 'P' AND C.owner = IC.table_owner AND C.table_name = IC.table_name
+			AND NVL(C.index_owner, C.owner) = IC.index_owner AND C.index_name = IC.index_name
+			AND (SELECT COUNT(*) FROM all_ind_columns X WHERE X.index_owner = IC.index_owner AND X.index_name = IC.index_name)
+				= (SELECT COUNT(*) FROM all_cons_columns CC WHERE CC.owner = C.owner AND CC.constraint_name = C.constraint_name)
+			AND NOT EXISTS (
+				SELECT 1 FROM all_ind_columns X
+				WHERE X.index_owner = IC.index_owner AND X.index_name = IC.index_name
+				AND NOT EXISTS (
+					SELECT 1 FROM all_cons_columns CC
+					WHERE CC.owner = C.owner AND CC.constraint_name = C.constraint_name
+					AND CC.position = X.column_position AND CC.column_name = X.column_name)))
+		ORDER BY IC.table_name, IC.index_name, IC.column_position`),
+			args: []driver.Value{"APP_SCHEMA", "JSON_DOCS"},
+			cols: []string{"table_name", "index_name", "column_name", "descend", "uniqueness", "column_expression", "index_type", "status", "funcidx_status"},
+			rows: [][]driver.Value{},
+		},
+	}
+
+	db := mkMockDB(t, ms)
+	defer db.Close()
+
+	conv := internal.MakeConv()
+	conv.SetSchemaMode()
+	isi := InfoSchemaImpl{DbName: "APP_SCHEMA", Db: db}
+	commonInfoSchema := common.InfoSchemaImpl{}
+
+	_, err := commonInfoSchema.GenerateSrcSchema(conv, isi, 1)
+	assert.Nil(t, err)
+
+	var table schema.Table
+	for _, tbl := range conv.SrcSchema {
+		if tbl.Name == "JSON_DOCS" {
+			table = tbl
+		}
+	}
+	assert.Equal(t, "JSON_DOCS", table.Name)
+
+	// IS JSON constraints must not auto-convert columns to JSON (to avoid losing
+	// lax JSON, duplicate keys, NOVALIDATE rows, or breaking indexed/PK columns).
+	payloadCol := table.ColDefs[table.ColNameIdMap["PAYLOAD"]]
+	assert.Equal(t, schema.Type{Name: "CLOB"}, payloadCol.Type)
+	metaCol := table.ColDefs[table.ColNameIdMap["META"]]
+	assert.Equal(t, schema.Type{Name: "VARCHAR2", Mods: []int64{4000}}, metaCol.Type)
+
+	// Disabled IS JSON constraint leaves CLOB untouched and records the disabled check.
+	disabledCol := table.ColDefs[table.ColNameIdMap["DISABLED_JSON"]]
+	assert.Equal(t, "CLOB", disabledCol.Type.Name)
+	assert.Equal(t, []string{"CK_DISABLED_JSON"}, table.DisabledCheckConstraints)
+
+	// Enabled IS JSON checks flow through CheckConstraints so Spanner expression
+	// verification drops them and reports InvalidCondition alongside valid checks.
+	checksByName := map[string]string{}
+	for _, ck := range table.CheckConstraints {
+		checksByName[ck.Name] = ck.Expr
+	}
+	assert.Equal(t, 3, len(checksByName))
+	assert.Equal(t, "(payload is json)", checksByName["CK_PAYLOAD_JSON"])
+	assert.Equal(t, "(META IS JSON (STRICT))", checksByName["CK_META_JSON"])
+	assert.Equal(t, "(QTY > 0)", checksByName["CK_QTY_POS"])
+
+	// Verify CLOB with IS JSON keeps its normal STRING mapping in both dialects.
+	toddl := ToDdlImpl{}
+	conv.SpDialect = constants.DIALECT_GOOGLESQL
+	spTypeGSQL, _ := toddl.ToSpannerType(conv, "", payloadCol.Type, false)
+	assert.Equal(t, ddl.String, spTypeGSQL.Name)
+
+	conv.SpDialect = constants.DIALECT_POSTGRESQL
+	spTypePG, _ := toddl.ToSpannerType(conv, "", payloadCol.Type, false)
+	assert.Equal(t, ddl.String, spTypePG.Name)
 }

@@ -114,6 +114,11 @@ func TestBatchedIssuesListAllColumns(t *testing.T) {
 			expected: []string{"Some columns have a source DB type without a time zone in table 'events': columns 'd1' (datetime2 mapped to timestamp), 'd2' (smalldatetime mapped to timestamp). " + IssueDB[internal.Datetime].Brief},
 		},
 		{
+			name:     "TimestampOffsetDropped mixed types (#1489)",
+			cols:     []testCol{{"a", schema.Type{Name: "datetimeoffset"}, tsType, internal.TimestampOffsetDropped}, {"b", schema.Type{Name: "TIMESTAMP(6) WITH TIME ZONE"}, tsType, internal.TimestampOffsetDropped}},
+			expected: []string{"Some columns have a source DB type with a time zone offset in table 'events': columns 'a' (datetimeoffset mapped to timestamp), 'b' (TIMESTAMP(6) WITH TIME ZONE mapped to timestamp). " + IssueDB[internal.TimestampOffsetDropped].Brief},
+		},
+		{
 			name:     "Timestamp",
 			cols:     []testCol{{"a", schema.Type{Name: "timestamp"}, tsType, internal.Timestamp}, {"b", schema.Type{Name: "timestamp"}, tsType, internal.Timestamp}},
 			expected: []string{"Some columns have source DB type 'timestamp without timezone' which is mapped to Spanner type timestamp in table 'events': columns 'a', 'b'. " + IssueDB[internal.Timestamp].Brief},

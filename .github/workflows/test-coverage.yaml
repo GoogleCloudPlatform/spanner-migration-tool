@@ -40,7 +40,7 @@ jobs:
           npm run build
       - name: Run backend unit tests
         run: |
-          go test ./... -coverprofile coverage.out -covermode count
+          go test -count=1 ./... -coverprofile coverage.out -covermode count
           go tool cover -func coverage.out
       
       - name: Run UI unit tests

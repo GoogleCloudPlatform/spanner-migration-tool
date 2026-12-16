@@ -77,7 +77,7 @@ func getSelectQuery(srcDb string, schemaName string, tableName string, colIds []
 				// float64 and lose precision (FLOAT holds up to 38 decimal digits).
 				s = fmt.Sprintf(`TO_CHAR("%s") AS "%s"`, cn, cn)
 			case "XMLTYPE":
-				s = fmt.Sprintf(`CAST(XMLTYPE.getStringVal("%s") AS VARCHAR2(4000)) AS "%s"`, cn, cn)
+				s = fmt.Sprintf(`XMLSERIALIZE(CONTENT "%s" AS CLOB NO INDENT) AS "%s"`, cn, cn)
 			case "SDO_GEOMETRY":
 				s = fmt.Sprintf(`SDO_UTIL.TO_WKTGEOMETRY("%s") AS "%s"`, cn, cn)
 			case "OBJECT":
@@ -386,7 +386,7 @@ func toType(dataType string, length sql.NullInt64, numericPrecision sql.NullInt6
 
 // GetConstraintsBatch filters ALL_CONSTRAINTS to selectively capture primary keys ('P')
 // and Check constraints ('C'). It filters out the check constraints Oracle creates for NOT NULL
-// columns since they are processed directly via table column definitions. It natively discovers 'IS JSON' check constraints.
+// columns since they are processed directly via table column definitions.
 // It does not capture foreign key constraints directly; they are fetched securely in GetForeignKeysBatch.
 // Functional dependencies or advanced check constraints using user-defined functions are unsupported
 // via standard schema mapping.
@@ -458,9 +458,6 @@ func (isi InfoSchemaImpl) GetConstraintsBatch(conv *internal.Conv, tables []comm
 		case "C":
 			if _, ok := m[tableName]; !ok {
 				m[tableName] = make(map[string][]string)
-			}
-			if status.String != "DISABLED" && condition.Valid && strings.Contains(condition.String, "IS JSON") {
-				m[tableName][col] = append(m[tableName][col], "J")
 			}
 			m[tableName][col] = append(m[tableName][col], constraint)
 
