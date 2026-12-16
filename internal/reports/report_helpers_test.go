@@ -377,3 +377,40 @@ func TestIdentityOptionsText(t *testing.T) {
 		})
 	}
 }
+
+func TestCollationIssueBatched(t *testing.T) {
+	tableId := "t1"
+	conv := internal.MakeConv()
+	nvarchar := schema.Type{Name: "nvarchar", Mods: []int64{50}}
+	str50 := ddl.Type{Name: ddl.String, Len: 50}
+	srcTable := schema.Table{Name: "events", Id: tableId, ColIds: []string{"c0", "c1", "c2"}, ColDefs: map[string]schema.Column{
+		"c0": {Name: "code", Id: "c0", Type: nvarchar, Collation: "Latin1_General_CS_AS"},
+		"c1": {Name: "plain", Id: "c1", Type: nvarchar},
+		"c2": {Name: "name", Id: "c2", Type: nvarchar, Collation: "French_CI_AS"},
+	}}
+	spTable := ddl.CreateTable{Name: "events", Id: tableId, ColIds: []string{"c0", "c1", "c2"}, ColDefs: map[string]ddl.ColumnDef{
+		"c0": {Name: "code", Id: "c0", T: str50},
+		"c1": {Name: "plain", Id: "c1", T: str50},
+		"c2": {Name: "name", Id: "c2", T: str50},
+	}}
+	issues := map[string][]internal.SchemaIssue{
+		"c0": {internal.CollationNotMigrated},
+		"c2": {internal.CollationNotMigrated},
+	}
+	conv.SrcSchema[tableId] = srcTable
+	conv.SpSchema[tableId] = spTable
+	conv.SchemaIssues[tableId] = internal.TableIssues{ColumnLevelIssues: issues}
+
+	var descriptions []string
+	for _, body := range buildTableReportBody(conv, tableId, issues, spTable, srcTable, nil, nil, nil) {
+		for _, issue := range body.IssueBody {
+			descriptions = append(descriptions, issue.Description)
+		}
+	}
+	expected := []string{"Table 'events': The source collation of columns 'code' (Latin1_General_CS_AS), 'name' (French_CI_AS) is not migrated. " + IssueDB[internal.CollationNotMigrated].Brief}
+	assert.Equal(t, expected, descriptions)
+
+	// Batched: counted as one warning for the table.
+	_, _, warnings := AnalyzeCols(conv, tableId)
+	assert.Equal(t, int64(1), warnings)
+}

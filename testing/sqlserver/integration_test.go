@@ -36,6 +36,8 @@ import (
 	"cloud.google.com/go/spanner"
 	database "cloud.google.com/go/spanner/admin/database/apiv1"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/conversion"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/testing/common"
 
 	"google.golang.org/api/iterator"
@@ -129,6 +131,41 @@ func TestIntegration_SQLserver_SchemaSubcommand(t *testing.T) {
 	}
 	defer dropDatabase(t, dbURI)
 	checkIdentityColumns(ctx, t, dbURI)
+	checkCollationIssues(t, filePrefix+".session.json")
+}
+
+// checkCollationIssues verifies that a column with a non-default collation
+// gets the collation issue, and a column on the database default does not.
+func checkCollationIssues(t *testing.T, sessionFile string) {
+	conv := internal.MakeConv()
+	if err := conversion.ReadSessionFile(conv, sessionFile); err != nil {
+		t.Fatalf("failed to read session file %s: %v", sessionFile, err)
+	}
+	tableId, err := internal.GetTableIdFromSrcName(conv.SrcSchema, "CollationTable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		column        string
+		wantCollation bool
+	}{
+		{"CaseSensitiveName", true}, // COLLATE Latin1_General_CS_AS
+		{"DefaultName", false},      // database default collation
+	} {
+		colId, err := internal.GetColIdFromSrcName(conv.SrcSchema[tableId].ColDefs, tc.column)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotCollation := false
+		for _, issue := range conv.SchemaIssues[tableId].ColumnLevelIssues[colId] {
+			if issue == internal.CollationNotMigrated {
+				gotCollation = true
+			}
+		}
+		if gotCollation != tc.wantCollation {
+			t.Fatalf("CollationTable.%s collation issue: got %v, want %v", tc.column, gotCollation, tc.wantCollation)
+		}
+	}
 }
 
 // checkIdentityColumns verifies that SQL Server IDENTITY columns are migrated

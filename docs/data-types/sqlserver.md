@@ -91,6 +91,11 @@ Spanner has no time-of-day type, so `TIME` is mapped to `STRING(MAX)` with a war
 `STRING` value (2,621,440 characters), so the report warns about a possible string overflow
 for each such column.
 
+Column collations are not migrated: Spanner has no column collation and compares and sorts
+strings by their bytes, so comparisons, sorting and case or accent matching can differ from
+SQL Server. The report lists the columns declared with a collation other than the database
+default, unless the collation is binary (`_BIN` or `_BIN2`).
+
 ## Binary types
 
 `VARBINARY(MAX)` and `IMAGE` are mapped to `BYTES(10485760)` in GoogleSQL and to `bytea` in

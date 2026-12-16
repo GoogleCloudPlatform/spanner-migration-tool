@@ -104,11 +104,11 @@ func TestProcessSchema(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"public", "user"},
-			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression"},
+			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression", "collation_name"},
 			rows: [][]driver.Value{
-				{"user_id", "text", nil, "NO", nil, nil, nil, nil, nil, nil},
-				{"name", "text", nil, "NO", nil, nil, nil, nil, nil, nil},
-				{"ref", "bigint", nil, "YES", nil, nil, nil, nil, nil, nil}},
+				{"user_id", "text", nil, "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"name", "text", nil, "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"ref", "bigint", nil, "YES", nil, nil, nil, nil, nil, nil, nil}},
 		},
 		// db call to fetch index happens after fetching of column
 		{
@@ -158,12 +158,12 @@ func TestProcessSchema(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"public", "cart"},
-			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression"},
+			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression", "collation_name"},
 			rows: [][]driver.Value{
-				{"productid", "text", nil, "NO", nil, nil, nil, nil, nil, nil},
-				{"userid", "text", nil, "NO", nil, nil, nil, nil, nil, nil},
-				{"quantity", "bigint", nil, "YES", nil, nil, 64, 0, nil, nil},
-				{"gen_col", "text", nil, "YES", nil, nil, nil, nil, "ALWAYS", "((productid || userid))"},
+				{"productid", "text", nil, "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"userid", "text", nil, "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"quantity", "bigint", nil, "YES", nil, nil, 64, 0, nil, nil, nil},
+				{"gen_col", "text", nil, "YES", nil, nil, nil, nil, "ALWAYS", "((productid || userid))", nil},
 			},
 		},
 		// db call to fetch index happens after fetching of column
@@ -215,10 +215,10 @@ func TestProcessSchema(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"public", "product"},
-			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression"},
+			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression", "collation_name"},
 			rows: [][]driver.Value{
-				{"product_id", "text", nil, "NO", nil, nil, nil, nil, nil, nil},
-				{"product_name", "text", nil, "NO", nil, nil, nil, nil, nil, nil}},
+				{"product_id", "text", nil, "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"product_name", "text", nil, "NO", nil, nil, nil, nil, nil, nil, nil}},
 		},
 		// db call to fetch index happens after fetching of column
 		{
@@ -265,29 +265,29 @@ func TestProcessSchema(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"public", "test"},
-			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression"},
+			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression", "collation_name"},
 			rows: [][]driver.Value{
-				{"id", "bigint", nil, "NO", "nextval('public.test_id_seq'::regclass)", nil, 64, 0, nil, nil},
-				{"aint", "ARRAY", "integer", "YES", nil, nil, nil, nil, nil, nil},
-				{"atext", "ARRAY", "text", "YES", nil, nil, nil, nil, nil, nil},
-				{"b", "boolean", nil, "YES", nil, nil, nil, nil, nil, nil},
-				{"bs", "bigint", nil, "NO", "nextval('test11_bs_seq'::regclass)", nil, 64, 0, nil, nil},
-				{"by", "bytea", nil, "YES", nil, nil, nil, nil, nil, nil},
-				{"c", "character", nil, "YES", nil, 1, nil, nil, nil, nil},
-				{"c_8", "character", nil, "YES", nil, 8, nil, nil, nil, nil},
-				{"d", "date", nil, "YES", nil, nil, nil, nil, nil, nil},
-				{"f8", "double precision", nil, "YES", nil, nil, 53, nil, nil, nil},
-				{"f4", "real", nil, "YES", nil, nil, 24, nil, nil, nil},
-				{"i8", "bigint", nil, "YES", nil, nil, 64, 0, nil, nil},
-				{"i4", "integer", nil, "YES", nil, nil, 32, 0, nil, nil},
-				{"i2", "smallint", nil, "YES", nil, nil, 16, 0, nil, nil},
-				{"num", "numeric", nil, "YES", nil, nil, nil, nil, nil, nil},
-				{"s", "integer", nil, "NO", "nextval('test11_s_seq'::regclass)", nil, 32, 0, nil, nil},
-				{"ts", "timestamp without time zone", nil, "YES", nil, nil, nil, nil, nil, nil},
-				{"tz", "timestamp with time zone", nil, "YES", nil, nil, nil, nil, nil, nil},
-				{"txt", "text", nil, "NO", nil, nil, nil, nil, nil, nil},
-				{"vc", "character varying", nil, "YES", nil, nil, nil, nil, nil, nil},
-				{"vc6", "character varying", nil, "YES", nil, 6, nil, nil, nil, nil}},
+				{"id", "bigint", nil, "NO", "nextval('public.test_id_seq'::regclass)", nil, 64, 0, nil, nil, nil},
+				{"aint", "ARRAY", "integer", "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"atext", "ARRAY", "text", "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"b", "boolean", nil, "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"bs", "bigint", nil, "NO", "nextval('test11_bs_seq'::regclass)", nil, 64, 0, nil, nil, nil},
+				{"by", "bytea", nil, "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"c", "character", nil, "YES", nil, 1, nil, nil, nil, nil, nil},
+				{"c_8", "character", nil, "YES", nil, 8, nil, nil, nil, nil, nil},
+				{"d", "date", nil, "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"f8", "double precision", nil, "YES", nil, nil, 53, nil, nil, nil, nil},
+				{"f4", "real", nil, "YES", nil, nil, 24, nil, nil, nil, nil},
+				{"i8", "bigint", nil, "YES", nil, nil, 64, 0, nil, nil, nil},
+				{"i4", "integer", nil, "YES", nil, nil, 32, 0, nil, nil, nil},
+				{"i2", "smallint", nil, "YES", nil, nil, 16, 0, nil, nil, nil},
+				{"num", "numeric", nil, "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"s", "integer", nil, "NO", "nextval('test11_s_seq'::regclass)", nil, 32, 0, nil, nil, nil},
+				{"ts", "timestamp without time zone", nil, "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"tz", "timestamp with time zone", nil, "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"txt", "text", nil, "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"vc", "character varying", nil, "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"vc6", "character varying", nil, "YES", nil, 6, nil, nil, nil, nil, nil}},
 		},
 		{
 			query: "SELECT a.attname, s.seqstart(.+) FROM pg_attribute a JOIN pg_sequence s (.+)",
@@ -338,11 +338,11 @@ func TestProcessSchema(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"public", "test_ref"},
-			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression"},
+			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression", "collation_name"},
 			rows: [][]driver.Value{
-				{"ref_id", "bigint", nil, "NO", nil, nil, 64, 0, nil, nil},
-				{"ref_txt", "text", nil, "NO", nil, nil, nil, nil, nil, nil},
-				{"abc", "text", nil, "NO", nil, nil, nil, nil, nil, nil}},
+				{"ref_id", "bigint", nil, "NO", nil, nil, 64, 0, nil, nil, nil},
+				{"ref_txt", "text", nil, "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"abc", "text", nil, "NO", nil, nil, nil, nil, nil, nil, nil}},
 		},
 		// db call to fetch index happens after fetching of column
 		{
@@ -669,11 +669,11 @@ func TestConvertSqlRow_MultiCol(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"public", "test"},
-			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression"},
+			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression", "collation_name"},
 			rows: [][]driver.Value{
-				{"a", "text", nil, "NO", nil, nil, nil, nil, nil, nil},
-				{"b", "double precision", nil, "YES", nil, nil, 53, nil, nil, nil},
-				{"c", "bigint", nil, "YES", nil, nil, 64, 0, nil, nil}},
+				{"a", "text", nil, "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"b", "double precision", nil, "YES", nil, nil, 53, nil, nil, nil, nil},
+				{"c", "bigint", nil, "YES", nil, nil, 64, 0, nil, nil, nil}},
 		},
 		// db call to fetch index happens after fetching of column
 		{
@@ -981,9 +981,9 @@ func TestGetColumns_BeforeGeneratedColumns(t *testing.T) {
 		WithArgs("public", "test").
 		WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "data_type", "is_nullable",
 			"column_default", "character_maximum_length", "numeric_precision", "numeric_scale",
-			"is_generated", "generation_expression"}).
-			AddRow("a", "bigint", nil, "NO", nil, nil, 64, 0, "NEVER", nil).
-			AddRow("b", "text", nil, "YES", "'x'::text", nil, nil, nil, "NEVER", nil))
+			"is_generated", "generation_expression", "collation_name"}).
+			AddRow("a", "bigint", nil, "NO", nil, nil, 64, 0, "NEVER", nil, nil).
+			AddRow("b", "text", nil, "YES", "'x'::text", nil, nil, nil, "NEVER", nil, nil))
 
 	conv := internal.MakeConv()
 	colDefs, colIds, err := isi.GetColumns(conv, table, nil, nil)
@@ -1017,12 +1017,12 @@ func TestGetColumns_StripsColumnTextCasts(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"public", "test"},
-			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression"},
+			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression", "collation_name"},
 			rows: [][]driver.Value{
-				{"id", "bigint", nil, "NO", nil, nil, 64, 0, "NEVER", nil},
-				{"up", "character varying", nil, "YES", nil, 50, nil, nil, "ALWAYS", "upper((sku)::text)"},
-				{"label", "text", nil, "YES", nil, nil, nil, nil, "ALWAYS", "((id)::text || (sku)::text)"},
-				{"sku", "character varying", nil, "YES", nil, 50, nil, nil, "NEVER", nil},
+				{"id", "bigint", nil, "NO", nil, nil, 64, 0, "NEVER", nil, nil},
+				{"up", "character varying", nil, "YES", nil, 50, nil, nil, "ALWAYS", "upper((sku)::text)", nil},
+				{"label", "text", nil, "YES", nil, nil, nil, nil, "ALWAYS", "((id)::text || (sku)::text)", nil},
+				{"sku", "character varying", nil, "YES", nil, 50, nil, nil, "NEVER", nil, nil},
 			},
 		},
 	}
@@ -1034,6 +1034,50 @@ func TestGetColumns_StripsColumnTextCasts(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Equal(t, "upper(sku)", colDefs[colIds[1]].GeneratedColumn.Value.Statement)
 	assert.Equal(t, "((id)::text || sku)", colDefs[colIds[2]].GeneratedColumn.Value.Statement)
+}
+
+func TestGetColumns_Collation(t *testing.T) {
+	ms := []mockSpec{
+		{
+			query: "SELECT (.+) FROM pg_attribute (.+)",
+			args:  []driver.Value{"public.test"},
+			cols:  []string{"attname"},
+		},
+		{
+			query: "SELECT (.+) FROM pg_attribute (.+) attgenerated (.+)",
+			args:  []driver.Value{"public.test"},
+			cols:  []string{"attname"},
+		},
+		{
+			query: "SELECT a.attname FROM pg_attribute a WHERE attrelid = (.+) AND attnum > 0 (.+) AND a.attidentity IN (.+)",
+			args:  []driver.Value{"public.test"},
+			cols:  []string{"attname"},
+		},
+		{
+			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
+			args:  []driver.Value{"public", "test"},
+			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression", "collation_name"},
+			rows: [][]driver.Value{
+				{"id", "bigint", nil, "NO", nil, nil, 64, 0, "NEVER", nil, nil},
+				{"name_de", "text", nil, "YES", nil, nil, nil, nil, "NEVER", nil, "de-DE-x-icu"},
+				{"name_us", "character varying", nil, "YES", nil, 50, nil, nil, "NEVER", nil, "en_US"},
+				{"note", "text", nil, "YES", nil, nil, nil, nil, "NEVER", nil, nil},
+				{"code_c", "text", nil, "YES", nil, nil, nil, nil, "NEVER", nil, "C"},
+				{"code_posix", "text", nil, "YES", nil, nil, nil, nil, "NEVER", nil, "POSIX"},
+			},
+		},
+	}
+	db := mkMockDB(t, ms)
+	conv := internal.MakeConv()
+	isi := InfoSchemaImpl{Db: db}
+	colDefs, colIds, err := isi.GetColumns(conv, common.SchemaAndName{Schema: "public", Name: "test"}, nil, nil)
+	assert.NoError(t, err)
+	if assert.Equal(t, 6, len(colIds)) {
+		want := []string{"", "de-DE-x-icu", "en_US", "", "", ""}
+		for i, w := range want {
+			assert.Equal(t, w, colDefs[colIds[i]].Collation, colDefs[colIds[i]].Name)
+		}
+	}
 }
 
 func TestGetCheckConstraints(t *testing.T) {
@@ -1306,11 +1350,11 @@ func TestGetColumns_SequenceOptions(t *testing.T) {
 		{
 			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
 			args:  []driver.Value{"public", "test"},
-			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression"},
+			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression", "collation_name"},
 			rows: [][]driver.Value{
-				{"id", "bigint", nil, "NO", nil, nil, 64, 0, "NEVER", nil},
-				{"ser", "integer", nil, "NO", "nextval('test_ser_seq'::regclass)", nil, 32, 0, "NEVER", nil},
-				{"n", "bigint", nil, "YES", nil, nil, 64, 0, "NEVER", nil},
+				{"id", "bigint", nil, "NO", nil, nil, 64, 0, "NEVER", nil, nil},
+				{"ser", "integer", nil, "NO", "nextval('test_ser_seq'::regclass)", nil, 32, 0, "NEVER", nil, nil},
+				{"n", "bigint", nil, "YES", nil, nil, 64, 0, "NEVER", nil, nil},
 			},
 		},
 		{

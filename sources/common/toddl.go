@@ -486,6 +486,9 @@ func convertTableColumnsAndPKs(conv *internal.Conv, toddl ToDdl, srcTable schema
 		if srcCol.Ignored.Default {
 			issues = append(issues, internal.DefaultValue)
 		}
+		if srcCol.Collation != "" {
+			issues = append(issues, internal.CollationNotMigrated)
+		}
 		if srcCol.Ignored.AutoIncrement { // TODO(adibh) - check why this is not there in postgres
 			issues = append(issues, internal.AutoIncrement)
 		}

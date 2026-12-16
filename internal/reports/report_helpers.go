@@ -166,6 +166,8 @@ type batchedCol struct {
 	name    string
 	srcType string
 	spType  string
+	// detail is shown after the column name when set, e.g. its collation.
+	detail string
 }
 
 // maxBatchedCols caps how many columns a batched issue message lists.
@@ -190,6 +192,9 @@ func describeBatchedCols(cols []batchedCol, withTypes bool) string {
 			break
 		}
 		name := fmt.Sprintf("'%s'", c.name)
+		if c.detail != "" {
+			name = fmt.Sprintf("%s (%s)", name, c.detail)
+		}
 		if withTypes && !sameTypes {
 			name = fmt.Sprintf("%s (%s mapped to %s)", name, c.srcType, c.spType)
 		}
@@ -512,7 +517,11 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 			for _, i := range issues[colId] {
 				if IssueDB[i].Severity == p.severity && IssueDB[i].batch {
 					srcColType, spColType := colTypes(colId)
-					batchedCols[i] = append(batchedCols[i], batchedCol{name: colName, srcType: srcColType, spType: spColType})
+					col := batchedCol{name: colName, srcType: srcColType, spType: spColType}
+					if i == internal.CollationNotMigrated {
+						col.detail = srcSchema.ColDefs[colId].Collation
+					}
+					batchedCols[i] = append(batchedCols[i], col)
 				}
 			}
 		}
@@ -583,6 +592,12 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
 						Description: fmt.Sprintf("Table '%s': Column '%s' is an identity primary key of type %s (mapped to %s), while Spanner identity columns must be INT64. An INT64 identity column was added as the primary key, and the source primary key columns are kept with a unique index. To use '%s' as the identity primary key instead, change its type to INT64, set Auto-Generation to IDENTITY, make it the primary key and drop the added primary key column", conv.SpSchema[tableId].Name, spColName, srcColType, spColType, spColName),
+					}
+					l = append(l, toAppend)
+				case internal.CollationNotMigrated:
+					toAppend := Issue{
+						Category:    IssueDB[i].Category,
+						Description: fmt.Sprintf("Table '%s': The source collation of %s is not migrated. %s", conv.SpSchema[tableId].Name, describeBatchedCols(batchedCols[i], false), IssueDB[i].Brief),
 					}
 					l = append(l, toAppend)
 				case internal.SequenceCreated:
@@ -993,6 +1008,8 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.ForeignKeyDeferrableNotSupported: {Brief: "Spanner does not support deferrable foreign keys, so it will be enforced immediately", Severity: warning, Category: "FOREIGN_KEY_DEFERRABLE_NOT_SUPPORTED"},
 	internal.DisabledObjectSkipped: {Brief: "is disabled, not validated or unusable in the source database and has been skipped", Severity: warning, Category: "DISABLED_OBJECT_SKIPPED",
 		CategoryDescription: "Disabled, not validated or unusable source database objects were skipped"},
+	internal.CollationNotMigrated: {Brief: "Spanner has no column collation and compares and sorts strings by their bytes, so comparisons, sorting and case or accent matching can differ from the source", Severity: warning, batch: true, Category: "COLLATION_NOT_MIGRATED",
+		CategoryDescription: "Source column collation was not migrated"},
 	internal.PGBytesLengthNotSupported: {Brief: "Spanner PostgreSQL bytea has no length, so the source length limit is not enforced", Severity: warning, Category: "PG_BYTES_LENGTH_NOT_SUPPORTED"},
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",

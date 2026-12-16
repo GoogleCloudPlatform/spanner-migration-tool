@@ -220,6 +220,7 @@ const (
 	NumericIndexNotSupported
 	ForeignKeyTypeMismatch
 	IdentityOptionsNotMigrated
+	CollationNotMigrated
 )
 
 const (
