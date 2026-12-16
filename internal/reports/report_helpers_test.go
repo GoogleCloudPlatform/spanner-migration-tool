@@ -157,3 +157,41 @@ func TestBatchedIssuesCapColumnList(t *testing.T) {
 	expected := []string{"Table 'events': Some columns will consume more storage in Spanner: columns 'c00', 'c01', 'c02', 'c03', 'c04', 'c05', 'c06', 'c07', 'c08', 'c09' and 2 more of type int are mapped to int64"}
 	assert.Equal(t, expected, batchedIssueDescriptions(cols))
 }
+
+// TestCollationNotMigratedBatched checks that collated columns are reported in
+// one entry per table that names every column and its collation, and that
+// they count as one warning for the table's rating rather than one per column.
+func TestCollationNotMigratedBatched(t *testing.T) {
+	tableId := "t1"
+	conv := internal.MakeConv()
+	srcTable := schema.Table{Name: "items", Id: tableId, ColDefs: map[string]schema.Column{}}
+	spTable := ddl.CreateTable{Name: "items", Id: tableId, ColDefs: map[string]ddl.ColumnDef{}}
+	issues := map[string][]internal.SchemaIssue{}
+	collations := []string{"Cyrillic_General_CI_AS", "Latin1_General_CS_AS", "Japanese_CI_AS", "Cyrillic_General_CI_AS"}
+	for idx, collation := range collations {
+		colId := fmt.Sprintf("c%d", idx)
+		name := fmt.Sprintf("col%d", idx)
+		srcTable.ColIds = append(srcTable.ColIds, colId)
+		srcTable.ColDefs[colId] = schema.Column{Name: name, Id: colId, Type: schema.Type{Name: "nvarchar", Mods: []int64{20}}, Collation: collation}
+		spTable.ColIds = append(spTable.ColIds, colId)
+		spTable.ColDefs[colId] = ddl.ColumnDef{Name: name, Id: colId, T: ddl.Type{Name: ddl.String, Len: 20}}
+		issues[colId] = []internal.SchemaIssue{internal.CollationNotMigrated}
+	}
+	conv.SrcSchema[tableId] = srcTable
+	conv.SpSchema[tableId] = spTable
+	conv.SchemaIssues[tableId] = internal.TableIssues{ColumnLevelIssues: issues}
+
+	var descriptions []string
+	for _, body := range buildTableReportBody(conv, tableId, issues, spTable, srcTable, nil, nil, nil) {
+		for _, issue := range body.IssueBody {
+			descriptions = append(descriptions, issue.Description)
+		}
+	}
+	assert.Equal(t, []string{
+		"Table 'items': the source collation is not migrated for columns 'col0' (Cyrillic_General_CI_AS), 'col1' (Latin1_General_CS_AS), 'col2' (Japanese_CI_AS), 'col3' (Cyrillic_General_CI_AS). " + IssueDB[internal.CollationNotMigrated].Brief,
+	}, descriptions)
+
+	_, cols, warnings := AnalyzeCols(conv, tableId)
+	assert.Equal(t, int64(4), cols)
+	assert.Equal(t, int64(1), warnings)
+}

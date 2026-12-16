@@ -36,6 +36,7 @@ import (
 	"cloud.google.com/go/spanner"
 	database "cloud.google.com/go/spanner/admin/database/apiv1"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal/reports"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/testing/common"
 
 	"google.golang.org/api/iterator"
@@ -129,6 +130,37 @@ func TestIntegration_SQLserver_SchemaSubcommand(t *testing.T) {
 	}
 	defer dropDatabase(t, dbURI)
 	checkIdentityColumns(ctx, t, dbURI)
+	checkCollationReport(t, filePrefix)
+}
+
+// checkCollationReport verifies that the report warns about a column whose
+// collation differs from the database default (CollatedColumns.Code), and not
+// about columns that use the database default collation.
+func checkCollationReport(t *testing.T, filePrefix string) {
+	data, err := os.ReadFile(fmt.Sprintf("%s.structured_report.json", filePrefix))
+	if err != nil {
+		t.Fatalf("failed to read structured report: %v", err)
+	}
+	var report reports.StructuredReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatalf("failed to parse structured report: %v", err)
+	}
+	var got []string
+	for _, tr := range report.TableReports {
+		for _, issues := range tr.Issues {
+			for _, issue := range issues.IssueList {
+				if issue.Category == "COLLATION_NOT_MIGRATED" {
+					got = append(got, issue.Description)
+				}
+			}
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("COLLATION_NOT_MIGRATED issues: got %d (%q), want 1 for table CollatedColumns", len(got), got)
+	}
+	if !strings.HasPrefix(got[0], "Table 'CollatedColumns': the source collation is not migrated for column 'Code' (Cyrillic_General_CI_AS).") {
+		t.Fatalf("COLLATION_NOT_MIGRATED issue: got %q, want only column 'Code' (Cyrillic_General_CI_AS) of table CollatedColumns", got[0])
+	}
 }
 
 // checkIdentityColumns verifies that SQL Server IDENTITY columns are migrated

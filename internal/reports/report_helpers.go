@@ -163,9 +163,10 @@ func buildTableReport(conv *internal.Conv, tableId string, badWrites map[string]
 
 // batchedCol is one column that has a batched issue.
 type batchedCol struct {
-	name    string
-	srcType string
-	spType  string
+	name      string
+	srcType   string
+	spType    string
+	collation string
 }
 
 // maxBatchedCols caps how many columns a batched issue message lists.
@@ -211,6 +212,27 @@ func describeBatchedCols(cols []batchedCol, withTypes bool) string {
 		verb = "are"
 	}
 	return fmt.Sprintf("%s %s of type %s %s mapped to %s", noun, list, cols[0].srcType, verb, cols[0].spType)
+}
+
+// describeCollatedCols lists the columns of a batched collation issue with
+// their source collations, e.g. "columns 'a' (BINARY_CI), 'b' (BINARY_CI)".
+// Only the first maxBatchedCols columns are listed, followed by "and N more".
+func describeCollatedCols(cols []batchedCol) string {
+	var names []string
+	for idx, c := range cols {
+		if idx == maxBatchedCols {
+			break
+		}
+		names = append(names, fmt.Sprintf("'%s' (%s)", c.name, c.collation))
+	}
+	list := strings.Join(names, ", ")
+	if len(cols) > maxBatchedCols {
+		list = fmt.Sprintf("%s and %d more", list, len(cols)-maxBatchedCols)
+	}
+	if len(cols) > 1 {
+		return "columns " + list
+	}
+	return "column " + list
 }
 
 func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string][]internal.SchemaIssue, spSchema ddl.CreateTable, srcSchema schema.Table, syntheticPK *string, uniquePK []string, tableLevelIssues []internal.SchemaIssue) []tableReportBody {
@@ -506,7 +528,7 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 			for _, i := range issues[colId] {
 				if IssueDB[i].Severity == p.severity && IssueDB[i].batch {
 					srcColType, spColType := colTypes(colId)
-					batchedCols[i] = append(batchedCols[i], batchedCol{name: colName, srcType: srcColType, spType: spColType})
+					batchedCols[i] = append(batchedCols[i], batchedCol{name: colName, srcType: srcColType, spType: spColType, collation: srcSchema.ColDefs[colId].Collation})
 				}
 			}
 		}
@@ -575,7 +597,7 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 				case internal.CollationNotMigrated:
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
-						Description: fmt.Sprintf("Table '%s': Column '%s' has the collation %s in the source, which is not migrated. %s", conv.SpSchema[tableId].Name, spColName, srcSchema.ColDefs[colId].Collation, IssueDB[i].Brief),
+						Description: fmt.Sprintf("Table '%s': the source collation is not migrated for %s. %s", conv.SpSchema[tableId].Name, describeCollatedCols(batchedCols[i]), IssueDB[i].Brief),
 					}
 					l = append(l, toAppend)
 				case internal.SequenceCreated:
@@ -984,7 +1006,7 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.ForeignKeyDeferrableNotSupported: {Brief: "Spanner does not support deferrable foreign keys, so it will be enforced immediately", Severity: warning, Category: "FOREIGN_KEY_DEFERRABLE_NOT_SUPPORTED"},
 	internal.DisabledObjectSkipped: {Brief: "is disabled, not validated or unusable in the source database and has been skipped", Severity: warning, Category: "DISABLED_OBJECT_SKIPPED",
 		CategoryDescription: "Disabled, not validated or unusable source database objects were skipped"},
-	internal.CollationNotMigrated: {Brief: "Spanner has no column collation and compares and sorts strings by their bytes, so comparisons and ordering on this column can differ from the source (e.g. a case-insensitive match no longer matches)", Severity: warning, Category: "COLLATION_NOT_MIGRATED",
+	internal.CollationNotMigrated: {Brief: "Spanner has no column collation and compares and sorts strings by their bytes, so comparisons, sorting and case or accent matching can differ from the source", Severity: warning, batch: true, Category: "COLLATION_NOT_MIGRATED",
 		CategoryDescription: "Source column collation was not migrated"},
 	internal.PGBytesLengthNotSupported: {Brief: "Spanner PostgreSQL bytea has no length, so the source length limit is not enforced", Severity: warning, Category: "PG_BYTES_LENGTH_NOT_SUPPORTED"},
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},

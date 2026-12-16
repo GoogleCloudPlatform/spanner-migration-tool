@@ -39,6 +39,8 @@ func TestGetType(t *testing.T) {
 		wantType   ddl.Type
 		wantErr    bool
 		wantIssues []internal.SchemaIssue
+		// initialIssues are the column's issues before the type change.
+		initialIssues []internal.SchemaIssue
 	}{
 		{
 			name:       "MySQL simple type",
@@ -126,6 +128,32 @@ func TestGetType(t *testing.T) {
 			wantErr:    false,
 			wantIssues: []internal.SchemaIssue{internal.Widened, internal.DefaultValue, internal.AutoIncrement},
 		},
+		{
+			// The conversion reported the collation; changing the type in the
+			// UI recomputes the column's issues and must keep it.
+			name:          "SQL Server collated column keeps collation warning after type change",
+			driver:        constants.SQLSERVER,
+			source:        constants.SQLSERVER,
+			dialect:       constants.DIALECT_GOOGLESQL,
+			srcCol:        schema.Column{Name: "code", Type: schema.Type{Name: "nvarchar", Mods: []int64{-1}}, Collation: "Cyrillic_General_CI_AS"},
+			initialIssues: []internal.SchemaIssue{internal.CollationNotMigrated},
+			newType:       ddl.Bytes,
+			wantType:      ddl.Type{Name: ddl.Bytes, Len: ddl.MaxLength},
+			wantErr:       false,
+			wantIssues:    []internal.SchemaIssue{internal.PossibleOverflow, internal.CollationNotMigrated},
+		},
+		{
+			name:          "Oracle collated column keeps collation warning after type change",
+			driver:        constants.ORACLE,
+			source:        constants.ORACLE,
+			dialect:       constants.DIALECT_GOOGLESQL,
+			srcCol:        schema.Column{Name: "CODE", Type: schema.Type{Name: "VARCHAR2"}, Collation: "BINARY_CI"},
+			initialIssues: []internal.SchemaIssue{internal.CollationNotMigrated},
+			newType:       ddl.Bytes,
+			wantType:      ddl.Type{Name: ddl.Bytes, Len: ddl.MaxLength},
+			wantErr:       false,
+			wantIssues:    []internal.SchemaIssue{internal.Widened, internal.CollationNotMigrated},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -154,6 +182,9 @@ func TestGetType(t *testing.T) {
 				},
 				SpDialect: tc.dialect,
 				Source:    tc.source,
+			}
+			if tc.initialIssues != nil {
+				conv.SchemaIssues[tableId].ColumnLevelIssues[colId] = tc.initialIssues
 			}
 
 			_, gotType, gotErr := GetType(conv, tc.newType, tableId, colId)

@@ -1550,10 +1550,11 @@ func TestCheckConstraintRenameReportedInNameChangesAndTableIssues(t *testing.T) 
 	}
 }
 
-// TestCollationNotMigratedReport checks that a column whose source collation
-// is not migrated (Spanner has no column collation) is reported as a warning
-// naming the column and its collation, instead of the table being rated as
-// mapped cleanly.
+// TestCollationNotMigratedReport checks that columns whose source collation
+// is not migrated (Spanner has no column collation) are reported as one
+// warning for the table naming each column and its collation, instead of the
+// table being rated as mapped cleanly. Like the other batched warnings, it
+// counts once per table.
 func TestCollationNotMigratedReport(t *testing.T) {
 	conv := internal.MakeConv()
 	conv.SetSchemaMode()
@@ -1583,18 +1584,14 @@ func TestCollationNotMigratedReport(t *testing.T) {
 	rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.ORACLE, "testdb", conv, nil, true, true)
 	if assert.Equal(t, 1, len(rep.TableReports)) {
 		tr := rep.TableReports[0]
-		assert.Equal(t, int64(2), tr.SchemaReport.Warnings)
+		assert.Equal(t, int64(1), tr.SchemaReport.Warnings)
 		assert.NotEqual(t, "EXCELLENT", tr.SchemaReport.Rating)
 		if assert.Equal(t, 1, len(tr.Issues)) {
-			brief := "Spanner has no column collation and compares and sorts strings by their bytes, so comparisons and ordering on this column can differ from the source (e.g. a case-insensitive match no longer matches)"
+			brief := "Spanner has no column collation and compares and sorts strings by their bytes, so comparisons, sorting and case or accent matching can differ from the source"
 			assert.Equal(t, []reports.Issue{
 				{
 					Category:    "COLLATION_NOT_MIGRATED",
-					Description: "Table 'ITEMS': Column 'CODE' has the collation BINARY_CI in the source, which is not migrated. " + brief,
-				},
-				{
-					Category:    "COLLATION_NOT_MIGRATED",
-					Description: "Table 'ITEMS': Column 'TITLE' has the collation BINARY_CI in the source, which is not migrated. " + brief,
+					Description: "Table 'ITEMS': the source collation is not migrated for columns 'CODE' (BINARY_CI), 'TITLE' (BINARY_CI). " + brief,
 				},
 			}, tr.Issues[0].IssueList)
 		}
