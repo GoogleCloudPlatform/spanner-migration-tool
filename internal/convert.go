@@ -195,6 +195,7 @@ const (
 	UniqueIndexPrimaryKeyNullable
 	DependentObjectDropped
 	ReservedIndexName
+	TimestampOffsetDropped
 )
 
 const (

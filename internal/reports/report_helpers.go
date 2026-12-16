@@ -594,6 +594,15 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 						Description: fmt.Sprintf("Some columns have a source DB type without a time zone in table '%s': %s. %s", conv.SpSchema[tableId].Name, describeBatchedCols(batchedCols[i], true), IssueDB[i].Brief),
 					}
 					l = append(l, toAppend)
+				case internal.TimestampOffsetDropped:
+					// Sources whose time zone aware types store an offset with
+					// each value (Oracle TIMESTAMP WITH TIME ZONE, SQL Server
+					// datetimeoffset). Batched like Datetime.
+					toAppend := Issue{
+						Category:    IssueDB[i].Category,
+						Description: fmt.Sprintf("Some columns have a source DB type with a time zone offset in table '%s': %s. %s", conv.SpSchema[tableId].Name, describeBatchedCols(batchedCols[i], true), IssueDB[i].Brief),
+					}
+					l = append(l, toAppend)
 				case internal.Widened:
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
@@ -973,7 +982,8 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",
 		CategoryDescription: "Indexes or foreign keys were dropped because a column they used was deleted"},
-	internal.ReservedIndexName: {Brief: "Spanner reserves the index name PRIMARY_KEY for the primary key of every table", Severity: warning, Category: "RESERVED_INDEX_NAME"},
+	internal.ReservedIndexName:      {Brief: "Spanner reserves the index name PRIMARY_KEY for the primary key of every table", Severity: warning, Category: "RESERVED_INDEX_NAME"},
+	internal.TimestampOffsetDropped: {Brief: "The source type stores a time zone offset or region with each value, while Spanner timestamp is an absolute point in time without one, so the offset or region is not kept. Add a column for it if the original offset or region is needed", Severity: warning, batch: true, Category: "TIMESTAMP_OFFSET_WARNING"},
 }
 
 type Severity int
