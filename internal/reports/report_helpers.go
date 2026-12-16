@@ -426,6 +426,12 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 				}
 				l = append(l, toAppend)
 			}
+			if conv.SpDialect == constants.DIALECT_POSTGRESQL && hasSchemaIssue(tableLevelIssues, internal.NumericIndexNotSupported) {
+				l = append(l, skippedPGNumericIndexIssues(conv, tableId)...)
+			}
+			if hasSchemaIssue(tableLevelIssues, internal.ForeignKeyTypeMismatch) {
+				l = append(l, skippedIncompatibleFKIssues(conv, tableId)...)
+			}
 			for _, spIdx := range conv.SpSchema[tableId].Indexes {
 				srcIdx, err := internal.GetSrcIndexFromId(conv.SrcSchema[tableId].Indexes, spIdx.Id)
 				if err != nil {
@@ -982,8 +988,11 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",
 		CategoryDescription: "Indexes or foreign keys were dropped because a column they used was deleted"},
-	internal.ReservedIndexName:      {Brief: "Spanner reserves the index name PRIMARY_KEY for the primary key of every table", Severity: warning, Category: "RESERVED_INDEX_NAME"},
-	internal.TimestampOffsetDropped: {Brief: "The source type stores a time zone offset or region with each value, while Spanner timestamp is an absolute point in time without one, so the offset or region is not kept. Add a column for it if the original offset or region is needed", Severity: warning, batch: true, Category: "TIMESTAMP_OFFSET_WARNING"},
+	internal.ReservedIndexName:           {Brief: "Spanner reserves the index name PRIMARY_KEY for the primary key of every table", Severity: warning, Category: "RESERVED_INDEX_NAME"},
+	internal.TimestampOffsetDropped:      {Brief: "The source type stores a time zone offset or region with each value, while Spanner timestamp is an absolute point in time without one, so the offset or region is not kept. Add a column for it if the original offset or region is needed", Severity: warning, batch: true, Category: "TIMESTAMP_OFFSET_WARNING"},
+	internal.ForeignKeyColumnTypeAligned: {Brief: "Column type was changed to match the referenced foreign key column", Severity: warning, Category: "FOREIGN_KEY_COLUMN_TYPE_ALIGNED"},
+	internal.NumericIndexNotSupported:    {Brief: "Spanner PostgreSQL does not support indexes on NUMERIC columns", Severity: warning, Category: "NUMERIC_INDEX_NOT_SUPPORTED"},
+	internal.ForeignKeyTypeMismatch:      {Brief: "Foreign key was skipped because its column types are incompatible with Spanner", Severity: warning, Category: "FOREIGN_KEY_TYPE_MISMATCH"},
 }
 
 type Severity int
@@ -1362,4 +1371,64 @@ func nameCollisionIssue(objectLabel, srcName, spName, tableName, clashKind, clas
 		Category:    IssueDB[internal.NameCollision].Category,
 		Description: desc,
 	}
+}
+
+func hasSchemaIssue(issues []internal.SchemaIssue, target internal.SchemaIssue) bool {
+	for _, iss := range issues {
+		if iss == target {
+			return true
+		}
+	}
+	return false
+}
+
+// skippedPGNumericIndexIssues renders one warning per source index on tableId
+// recorded in conv.SkippedNumericIndexes as skipped in PostgreSQL dialect
+// because a key column is NUMERIC.
+func skippedPGNumericIndexIssues(conv *internal.Conv, tableId string) []Issue {
+	sp := conv.SpSchema[tableId]
+	var out []Issue
+	for _, skipped := range conv.SkippedNumericIndexes[tableId] {
+		var numCols []string
+		for _, cid := range skipped.ColumnIds {
+			if col, ok := sp.ColDefs[cid]; ok {
+				numCols = append(numCols, col.Name)
+			}
+		}
+		if len(numCols) == 0 {
+			numCols = skipped.Columns
+		}
+		if len(numCols) == 0 {
+			continue
+		}
+		kind := "Index"
+		if skipped.Unique {
+			kind = "UNIQUE index"
+		}
+		out = append(out, Issue{
+			Category: IssueDB[internal.NumericIndexNotSupported].Category,
+			Description: fmt.Sprintf("Table '%s': %s '%s' on column(s) '%s' was skipped because %s",
+				sp.Name, kind, skipped.Name, strings.Join(numCols, ", "), IssueDB[internal.NumericIndexNotSupported].Brief),
+		})
+	}
+	return out
+}
+
+// skippedIncompatibleFKIssues renders one warning per source foreign key on
+// tableId recorded in conv.SkippedForeignKeys as skipped because its column
+// types are incompatible with Spanner.
+func skippedIncompatibleFKIssues(conv *internal.Conv, tableId string) []Issue {
+	sp := conv.SpSchema[tableId]
+	var out []Issue
+	for _, skipped := range conv.SkippedForeignKeys[tableId] {
+		if len(skipped.Reasons) == 0 {
+			continue
+		}
+		out = append(out, Issue{
+			Category: IssueDB[internal.ForeignKeyTypeMismatch].Category,
+			Description: fmt.Sprintf("Table '%s': Foreign Key '%s' was skipped because %s",
+				sp.Name, skipped.Name, strings.Join(skipped.Reasons, "; ")),
+		})
+	}
+	return out
 }
