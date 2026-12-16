@@ -228,6 +228,7 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 		colDefs[tableName][colId] = c
 		colIds[tableName] = append(colIds[tableName], colId)
 	}
+	isi.addAutoIncrementOptions(conv, colDefs)
 
 	result := make(map[string]common.TableColumns)
 	for _, t := range tables {
@@ -237,6 +238,77 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 		}
 	}
 	return result, nil
+}
+
+// autoIncrementOptionRegex matches the AUTO_INCREMENT table option on the last
+// line of SHOW CREATE TABLE, which holds the table options.
+var autoIncrementOptionRegex = regexp.MustCompile(`(?m)^\).*\bAUTO_INCREMENT=(\d+)`)
+
+// addAutoIncrementOptions records the increment of each AUTO_INCREMENT column
+// and, for an empty table, its next value, which Spanner identity columns don't
+// keep. MySQL keeps no start value: the AUTO_INCREMENT table option is the value
+// the next row gets and moves with every insert, so it only reflects a setting
+// (such as AUTO_INCREMENT=1000) while the table is empty. The increment is the
+// server's auto_increment_increment, which applies to every table.
+func (isi InfoSchemaImpl) addAutoIncrementOptions(conv *internal.Conv, colDefs map[string]map[string]schema.Column) {
+	tableNames := make([]string, 0, len(colDefs))
+	for tableName := range colDefs {
+		tableNames = append(tableNames, tableName)
+	}
+	sort.Strings(tableNames)
+	var increment string
+	incrementRead := false
+	for _, tableName := range tableNames {
+		for colId, c := range colDefs[tableName] {
+			if c.AutoGen.GenerationType != constants.AUTO_INCREMENT {
+				continue
+			}
+			if !incrementRead {
+				increment = isi.getAutoIncrementIncrement(conv)
+				incrementRead = true
+			}
+			c.IdentityIncrement = increment
+			c.IdentityNextValue = isi.getEmptyTableNextValue(conv, tableName)
+			colDefs[tableName][colId] = c
+		}
+	}
+}
+
+// getAutoIncrementIncrement returns the server's auto_increment_increment.
+func (isi InfoSchemaImpl) getAutoIncrementIncrement(conv *internal.Conv) string {
+	var increment sql.NullString
+	if err := isi.Db.QueryRow("SELECT @@GLOBAL.auto_increment_increment").Scan(&increment); err != nil {
+		conv.Unexpected(fmt.Sprintf("couldn't get auto_increment_increment: %s", err))
+		return ""
+	}
+	return increment.String
+}
+
+// getEmptyTableNextValue returns the next AUTO_INCREMENT value of a table that
+// has no rows, or "" if the table has rows or the value can't be read.
+// SHOW CREATE TABLE is used because information_schema.TABLES.AUTO_INCREMENT
+// can be a cached, stale value (MySQL 8.0 information_schema_stats_expiry).
+func (isi InfoSchemaImpl) getEmptyTableNextValue(conv *internal.Conv, tableName string) string {
+	quote := func(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
+	table := quote(isi.DbName) + "." + quote(tableName)
+	var hasRows bool
+	if err := isi.Db.QueryRow(fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %s)", table)).Scan(&hasRows); err != nil {
+		conv.Unexpected(fmt.Sprintf("couldn't check whether table %s has rows: %s", tableName, err))
+		return ""
+	}
+	if hasRows {
+		return ""
+	}
+	var name, createTable string
+	if err := isi.Db.QueryRow(fmt.Sprintf("SHOW CREATE TABLE %s", table)).Scan(&name, &createTable); err != nil {
+		conv.Unexpected(fmt.Sprintf("couldn't get AUTO_INCREMENT value for table %s: %s", tableName, err))
+		return ""
+	}
+	if m := autoIncrementOptionRegex.FindStringSubmatch(createTable); m != nil {
+		return m[1]
+	}
+	// MySQL omits the option while the next value is 1.
+	return ""
 }
 
 func buildColumn(conv *internal.Conv, colId, colName, dataType, columnType, isNullable string, colDefault, colExtra, colGeneratedExpression sql.NullString, charMaxLen, numericPrecision, numericScale sql.NullInt64) schema.Column {

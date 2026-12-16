@@ -63,6 +63,13 @@ type Column struct {
 	AutoGen         ddl.AutoGenCol
 	DefaultValue    ddl.DefaultValue
 	GeneratedColumn ddl.GeneratedColumn
+	// IdentitySeed and IdentityIncrement are the source's identity start value
+	// and step, when the source reports them. IdentityNextValue is the value the
+	// source would generate next, for sources that keep no start value (MySQL
+	// AUTO_INCREMENT). Spanner identity columns keep none of them.
+	IdentitySeed      string `json:",omitempty"`
+	IdentityIncrement string `json:",omitempty"`
+	IdentityNextValue string `json:",omitempty"`
 }
 
 // ForeignKey represents a foreign key.

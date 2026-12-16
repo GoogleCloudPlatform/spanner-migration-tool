@@ -436,7 +436,52 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 			colDefs[id] = cd
 		}
 	}
+	if len(serialCols) > 0 || len(identityCols) > 0 {
+		seqOpts := isi.getSequenceOptions(conv, table)
+		for id, cd := range colDefs {
+			if opts, ok := seqOpts[cd.Name]; ok && cd.AutoGen.GenerationType == constants.SERIAL {
+				cd.IdentitySeed, cd.IdentityIncrement = opts.start, opts.increment
+				colDefs[id] = cd
+			}
+		}
+	}
 	return colDefs, colIds, nil
+}
+
+// sequenceOptions holds the start value and increment of a column's sequence.
+type sequenceOptions struct {
+	start, increment string
+}
+
+// getSequenceOptions returns, by column name, the start value and increment of
+// the sequences behind the table's serial and identity columns. Spanner
+// identity columns have no increment and generate bit-reversed values, so these
+// are only reported, not migrated.
+func (isi InfoSchemaImpl) getSequenceOptions(conv *internal.Conv, table common.SchemaAndName) map[string]sequenceOptions {
+	q := `SELECT a.attname, s.seqstart::text, s.seqincrement::text FROM pg_attribute a
+        JOIN pg_sequence s ON s.seqrelid = pg_get_serial_sequence(a.attrelid::regclass::text, a.attname)::regclass
+        WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped;`
+	rows, err := isi.Db.Query(q, table.Schema+"."+table.Name)
+	if err != nil {
+		// pg_sequence is absent before PG 10.
+		if sqlState(err) == undefinedTable {
+			return nil
+		}
+		conv.Unexpected(fmt.Sprintf("Couldn't get sequence start value and increment for table %s.%s: %s", table.Schema, table.Name, err))
+		return nil
+	}
+	defer rows.Close()
+	res := make(map[string]sequenceOptions)
+	for rows.Next() {
+		var colName string
+		var opts sequenceOptions
+		if err := rows.Scan(&colName, &opts.start, &opts.increment); err != nil {
+			conv.Unexpected(fmt.Sprintf("Can't scan sequence options for table %s.%s: %s", table.Schema, table.Name, err))
+			continue
+		}
+		res[colName] = opts
+	}
+	return res
 }
 
 // getVirtualColumns returns a table's VIRTUAL generated columns (PostgreSQL 18+).
@@ -468,6 +513,9 @@ func (isi InfoSchemaImpl) getVirtualColumns(conv *internal.Conv, table common.Sc
 
 // undefinedColumn is the SQLSTATE for a reference to a column that doesn't exist.
 const undefinedColumn = "42703"
+
+// undefinedTable is the SQLSTATE for a reference to a table that doesn't exist.
+const undefinedTable = "42P01"
 
 // sqlState returns the SQLSTATE of a Postgres server error, or "" if err didn't
 // come from the server.

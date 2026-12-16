@@ -289,6 +289,12 @@ func TestProcessSchema(t *testing.T) {
 				{"vc", "character varying", nil, "YES", nil, nil, nil, nil, nil, nil},
 				{"vc6", "character varying", nil, "YES", nil, 6, nil, nil, nil, nil}},
 		},
+		{
+			query: "SELECT a.attname, s.seqstart(.+) FROM pg_attribute a JOIN pg_sequence s (.+)",
+			args:  []driver.Value{"public.test"},
+			cols:  []string{"attname", "seqstart", "seqincrement"},
+			rows:  [][]driver.Value{{"id", "1", "1"}},
+		},
 		// db call to fetch index happens after fetching of column
 		{
 			query: "SELECT (.+) FROM pg_index (.+)",
@@ -1278,6 +1284,72 @@ func TestGetIdentityColumns(t *testing.T) {
 
 // PG 9.6 has no pg_attribute.attidentity. lib/pq (direct) and pgx (Cloud SQL)
 // report the resulting undefined_column on different error types.
+func TestGetColumns_SequenceOptions(t *testing.T) {
+	ms := []mockSpec{
+		{
+			query: "SELECT (.+) FROM pg_attribute (.+)",
+			args:  []driver.Value{"public.test"},
+			cols:  []string{"attname"},
+			rows:  [][]driver.Value{{"ser"}},
+		},
+		{
+			query: "SELECT (.+) FROM pg_attribute (.+) attgenerated (.+)",
+			args:  []driver.Value{"public.test"},
+			cols:  []string{"attname"},
+		},
+		{
+			query: "SELECT a.attname FROM pg_attribute a WHERE attrelid = (.+) AND attnum > 0 (.+) AND a.attidentity IN (.+)",
+			args:  []driver.Value{"public.test"},
+			cols:  []string{"attname"},
+			rows:  [][]driver.Value{{"id"}},
+		},
+		{
+			query: "SELECT (.+) FROM information_schema.COLUMNS (.+)",
+			args:  []driver.Value{"public", "test"},
+			cols:  []string{"column_name", "data_type", "data_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "is_generated", "generation_expression"},
+			rows: [][]driver.Value{
+				{"id", "bigint", nil, "NO", nil, nil, 64, 0, "NEVER", nil},
+				{"ser", "integer", nil, "NO", "nextval('test_ser_seq'::regclass)", nil, 32, 0, "NEVER", nil},
+				{"n", "bigint", nil, "YES", nil, nil, 64, 0, "NEVER", nil},
+			},
+		},
+		{
+			query: "SELECT a.attname, s.seqstart(.+) FROM pg_attribute a JOIN pg_sequence s (.+)",
+			args:  []driver.Value{"public.test"},
+			cols:  []string{"attname", "seqstart", "seqincrement"},
+			rows:  [][]driver.Value{{"id", "1000", "10"}, {"ser", "5", "-1"}},
+		},
+	}
+	db := mkMockDB(t, ms)
+	conv := internal.MakeConv()
+	isi := InfoSchemaImpl{Db: db}
+
+	colDefs, colIds, err := isi.GetColumns(conv, common.SchemaAndName{Schema: "public", Name: "test"}, nil, nil)
+	assert.Nil(t, err)
+	assert.Equal(t, int64(0), conv.Unexpecteds())
+	assert.Equal(t, "1000", colDefs[colIds[0]].IdentitySeed)
+	assert.Equal(t, "10", colDefs[colIds[0]].IdentityIncrement)
+	assert.Equal(t, "5", colDefs[colIds[1]].IdentitySeed)
+	assert.Equal(t, "-1", colDefs[colIds[1]].IdentityIncrement)
+	assert.Equal(t, "", colDefs[colIds[2]].IdentitySeed)
+	assert.Equal(t, "", colDefs[colIds[2]].IdentityIncrement)
+}
+
+// PG 9.6 has no pg_sequence catalog; the options are then not reported.
+func TestGetSequenceOptionsUndefinedTable(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	assert.Nil(t, err)
+	defer db.Close()
+	mock.ExpectQuery("SELECT a.attname, s.seqstart(.+) FROM pg_attribute a JOIN pg_sequence s (.+)").
+		WithArgs("public.my_table").
+		WillReturnError(&pq.Error{Code: "42P01", Message: `relation "pg_sequence" does not exist`})
+
+	conv := internal.MakeConv()
+	isi := InfoSchemaImpl{Db: db}
+	assert.Empty(t, isi.getSequenceOptions(conv, common.SchemaAndName{Schema: "public", Name: "my_table"}))
+	assert.Equal(t, int64(0), conv.Unexpecteds())
+}
+
 func TestGetIdentityColumnsUndefinedColumn(t *testing.T) {
 	msg := "column a.attidentity does not exist"
 	tests := []struct {

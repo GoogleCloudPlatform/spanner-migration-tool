@@ -205,6 +205,12 @@ func TestGenerateSrcSchema(t *testing.T) {
 			},
 		},
 		{
+			query: regexp.QuoteMeta(`SELECT TABLE_NAME, COLUMN_NAME, IDENTITY_OPTIONS FROM ALL_TAB_IDENTITY_COLS WHERE OWNER = :1 AND TABLE_NAME IN (:2)`),
+			args:  []driver.Value{"TESTDB", "TEST_TABLE"},
+			cols:  []string{"TABLE_NAME", "COLUMN_NAME", "IDENTITY_OPTIONS"},
+			rows:  [][]driver.Value{{"TEST_TABLE", "ID", "START WITH: 1, INCREMENT BY: 1, MAX_VALUE: 9999999999999999999999999999, MIN_VALUE: 1, CYCLE_FLAG: N, CACHE_SIZE: 20"}},
+		},
+		{
 			query: regexp.QuoteMeta(`SELECT 
 			k.table_name,
 			k.column_name,
@@ -415,6 +421,12 @@ func TestGetColumnsBatchDefaults(t *testing.T) {
 				{"DEFS", "VIRT_COL", "NUMBER", "Y", `"PRICE"*"QTY"`, nil, nil, nil, "NO", "YES"},
 			},
 		},
+		{
+			query: regexp.QuoteMeta(`SELECT TABLE_NAME, COLUMN_NAME, IDENTITY_OPTIONS FROM ALL_TAB_IDENTITY_COLS WHERE OWNER = :1 AND TABLE_NAME IN (:2)`),
+			args:  []driver.Value{"TESTDB", "DEFS"},
+			cols:  []string{"TABLE_NAME", "COLUMN_NAME", "IDENTITY_OPTIONS"},
+			rows:  [][]driver.Value{{"DEFS", "ID", "START WITH: 1000, INCREMENT BY: -10, MAX_VALUE: 9999999999999999999999999999, MIN_VALUE: 1, CYCLE_FLAG: N, CACHE_SIZE: 20"}},
+		},
 	}
 	db := mkMockDB(t, ms)
 	defer db.Close()
@@ -432,6 +444,10 @@ func TestGetColumnsBatchDefaults(t *testing.T) {
 
 	assert.False(t, byName["ID"].DefaultValue.IsPresent)
 	assert.False(t, byName["ID"].Ignored.Default)
+	assert.Equal(t, "1000", byName["ID"].IdentitySeed)
+	assert.Equal(t, "-10", byName["ID"].IdentityIncrement)
+	assert.Equal(t, "", byName["STATUS"].IdentitySeed)
+	assert.Equal(t, int64(0), conv.Unexpecteds())
 
 	assert.True(t, byName["STATUS"].DefaultValue.IsPresent)
 	assert.Equal(t, "'ACTIVE'", byName["STATUS"].DefaultValue.Value.Statement)

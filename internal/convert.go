@@ -219,6 +219,7 @@ const (
 	ForeignKeyColumnTypeAligned
 	NumericIndexNotSupported
 	ForeignKeyTypeMismatch
+	IdentityOptionsNotMigrated
 )
 
 const (
