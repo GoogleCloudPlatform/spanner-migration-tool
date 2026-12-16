@@ -1382,102 +1382,52 @@ func hasSchemaIssue(issues []internal.SchemaIssue, target internal.SchemaIssue) 
 	return false
 }
 
-// skippedPGNumericIndexIssues builds one warning per source index on tableId
-// that was skipped in PostgreSQL dialect because a key column is NUMERIC.
+// skippedPGNumericIndexIssues renders one warning per source index on tableId
+// recorded in conv.SkippedNumericIndexes as skipped in PostgreSQL dialect
+// because a key column is NUMERIC.
 func skippedPGNumericIndexIssues(conv *internal.Conv, tableId string) []Issue {
 	sp := conv.SpSchema[tableId]
-	src := conv.SrcSchema[tableId]
-	spIdxIds := make(map[string]bool, len(sp.Indexes))
-	for _, idx := range sp.Indexes {
-		spIdxIds[idx.Id] = true
-	}
-	disabled := make(map[string]bool, len(src.DisabledIndexes))
-	for _, name := range src.DisabledIndexes {
-		disabled[name] = true
-	}
-	pkCols := conv.UniquePKey[tableId]
 	var out []Issue
-	for _, srcIdx := range src.Indexes {
-		if spIdxIds[srcIdx.Id] || disabled[srcIdx.Name] {
-			continue
-		}
-		if srcIdx.Unique && len(pkCols) > 0 && sameKeyColIds(srcIdx.Keys, pkCols) {
-			continue
-		}
+	for _, skipped := range conv.SkippedNumericIndexes[tableId] {
 		var numCols []string
-		for _, k := range srcIdx.Keys {
-			if col, ok := sp.ColDefs[k.ColId]; ok && col.T.Name == ddl.Numeric {
+		for _, cid := range skipped.ColumnIds {
+			if col, ok := sp.ColDefs[cid]; ok {
 				numCols = append(numCols, col.Name)
 			}
+		}
+		if len(numCols) == 0 {
+			numCols = skipped.Columns
 		}
 		if len(numCols) == 0 {
 			continue
 		}
 		kind := "Index"
-		if srcIdx.Unique {
+		if skipped.Unique {
 			kind = "UNIQUE index"
 		}
 		out = append(out, Issue{
 			Category: IssueDB[internal.NumericIndexNotSupported].Category,
 			Description: fmt.Sprintf("Table '%s': %s '%s' on column(s) '%s' was skipped because %s",
-				sp.Name, kind, srcIdx.Name, strings.Join(numCols, ", "), IssueDB[internal.NumericIndexNotSupported].Brief),
+				sp.Name, kind, skipped.Name, strings.Join(numCols, ", "), IssueDB[internal.NumericIndexNotSupported].Brief),
 		})
 	}
 	return out
 }
 
-// skippedIncompatibleFKIssues builds one warning per source foreign key on
-// tableId that was skipped because its column types are incompatible with Spanner.
+// skippedIncompatibleFKIssues renders one warning per source foreign key on
+// tableId recorded in conv.SkippedForeignKeys as skipped because its column
+// types are incompatible with Spanner.
 func skippedIncompatibleFKIssues(conv *internal.Conv, tableId string) []Issue {
 	sp := conv.SpSchema[tableId]
-	src := conv.SrcSchema[tableId]
-	spFkIds := make(map[string]bool, len(sp.ForeignKeys))
-	for _, fk := range sp.ForeignKeys {
-		spFkIds[fk.Id] = true
-	}
-	disabled := make(map[string]bool, len(src.DisabledForeignKeys))
-	for _, name := range src.DisabledForeignKeys {
-		disabled[name] = true
-	}
-	isPg := conv.SpDialect == constants.DIALECT_POSTGRESQL
-	printType := func(t ddl.Type) string {
-		if isPg {
-			return t.PGPrintColumnDefType(false)
-		}
-		return t.PrintColumnDefType(false)
-	}
 	var out []Issue
-	for _, srcFk := range src.ForeignKeys {
-		if spFkIds[srcFk.Id] || disabled[srcFk.Name] {
-			continue
-		}
-		parentSp, ok := conv.SpSchema[srcFk.ReferTableId]
-		if !ok || len(srcFk.ColIds) != len(srcFk.ReferColumnIds) {
-			continue
-		}
-		var reasons []string
-		for i, colId := range srcFk.ColIds {
-			refColId := srcFk.ReferColumnIds[i]
-			childCol, ok1 := sp.ColDefs[colId]
-			parentCol, ok2 := parentSp.ColDefs[refColId]
-			if !ok1 || !ok2 {
-				continue
-			}
-			if childCol.T.Name != parentCol.T.Name || childCol.T.IsArray != parentCol.T.IsArray {
-				reasons = append(reasons, fmt.Sprintf("column '%s' (%s) does not match referenced column '%s.%s' (%s)",
-					childCol.Name, printType(childCol.T), parentSp.Name, parentCol.Name, printType(parentCol.T)))
-			} else if isPg && childCol.T.Name == ddl.Numeric {
-				reasons = append(reasons, fmt.Sprintf("Spanner PostgreSQL does not support foreign keys on NUMERIC column '%s' referencing '%s.%s'",
-					childCol.Name, parentSp.Name, parentCol.Name))
-			}
-		}
-		if len(reasons) == 0 {
+	for _, skipped := range conv.SkippedForeignKeys[tableId] {
+		if len(skipped.Reasons) == 0 {
 			continue
 		}
 		out = append(out, Issue{
 			Category: IssueDB[internal.ForeignKeyTypeMismatch].Category,
 			Description: fmt.Sprintf("Table '%s': Foreign Key '%s' was skipped because %s",
-				sp.Name, srcFk.Name, strings.Join(reasons, "; ")),
+				sp.Name, skipped.Name, strings.Join(skipped.Reasons, "; ")),
 		})
 	}
 	return out

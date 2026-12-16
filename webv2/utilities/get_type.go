@@ -57,11 +57,9 @@ func GetType(conv *internal.Conv, newType, tableId, colId string) (ddl.CreateTab
 	default:
 		return sp, ty, fmt.Errorf("driver : '%s' is not supported", sessionState.Driver)
 	}
-	if conv.SpDialect == constants.DIALECT_POSTGRESQL && ty.Name == ddl.Numeric && common.IsUniqueIndexKey(colId, conv.SrcSchema[tableId]) {
-		ty = ddl.Type{Name: ddl.String, Len: ddl.MaxLength, IsArray: false}
-		if !IsSchemaIssuePresent(issues, internal.NumericPKNotSupported) {
-			issues = append(issues, internal.NumericPKNotSupported)
-		}
+	if len(srcCol.Type.ArrayBounds) == 0 {
+		isSpannerKey := common.IsSpannerUniqueIndexKey(colId, sp) || common.IsSpannerPrimaryKey(colId, sp)
+		ty, issues = common.ApplyPGUniqueNumericType(conv, ty, issues, isSpannerKey)
 	}
 	if len(srcCol.Type.ArrayBounds) > 0 && conv.SpDialect == constants.DIALECT_POSTGRESQL {
 		ty = ddl.Type{Name: ddl.String, Len: ddl.MaxLength}

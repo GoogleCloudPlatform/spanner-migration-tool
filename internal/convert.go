@@ -64,7 +64,9 @@ type Conv struct {
 	DefaultIdentityOptions ddl.IdentityOptions     // Default values to use for IDENTITY columns
 	NonPublicTables        []string                `json:",omitempty"` // Non-public schema tables skipped during migration.
 	NonPublicRefs          map[string][]string     `json:",omitempty"` // Source table name -> non-public schema tables it referenced.
-	DroppedDependents      map[string][]DroppedDependent `json:",omitempty"` // Table id -> indexes and foreign keys dropped because a column they used was deleted.
+	DroppedDependents      map[string][]DroppedDependent    `json:",omitempty"` // Table id -> indexes and foreign keys dropped because a column they used was deleted.
+	SkippedNumericIndexes  map[string][]SkippedNumericIndex `json:",omitempty"` // Table id -> indexes skipped in PostgreSQL dialect because a key column is NUMERIC.
+	SkippedForeignKeys     map[string][]SkippedForeignKey   `json:",omitempty"` // Table id -> foreign keys skipped because their column types are incompatible with Spanner.
 }
 
 // DroppedDependentKind is the kind of object recorded in DroppedDependent.
@@ -83,6 +85,24 @@ type DroppedDependent struct {
 	Name           string
 	ColumnName     string
 	ReferTableName string `json:",omitempty"`
+}
+
+// SkippedNumericIndex records a source index that was skipped in Spanner
+// PostgreSQL because one or more of its key columns are NUMERIC.
+type SkippedNumericIndex struct {
+	Id        string
+	Name      string
+	Unique    bool
+	ColumnIds []string `json:",omitempty"`
+	Columns   []string
+}
+
+// SkippedForeignKey records a source foreign key that was skipped because its
+// column types are incompatible with Spanner.
+type SkippedForeignKey struct {
+	Id      string
+	Name    string
+	Reasons []string
 }
 
 type InvalidCheckExp struct {

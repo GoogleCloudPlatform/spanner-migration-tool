@@ -175,159 +175,100 @@ func TestSkippedPGNumericIndexIssues(t *testing.T) {
 	conv.SrcSchema[tableId] = schema.Table{
 		Name: "orders",
 		Id:   tableId,
-		ColDefs: map[string]schema.Column{
-			"c1": {Id: "c1", Name: "id"},
-			"c2": {Id: "c2", Name: "amount"},
-			"c3": {Id: "c3", Name: "tax"},
-			"c4": {Id: "c4", Name: "code"},
-			"c5": {Id: "c5", Name: "pk_num"},
-		},
 		Indexes: []schema.Index{
-			// Skipped non-unique index on single NUMERIC column -> reported.
 			{Id: "i1", Name: "ix_amount", Unique: false, Keys: []schema.Key{{ColId: "c2"}}},
-			// Skipped UNIQUE index on composite (NUMERIC, INT64, NUMERIC) -> reported with NUMERIC columns only.
-			{Id: "i2", Name: "uq_amount_tax", Unique: true, Keys: []schema.Key{{ColId: "c2"}, {ColId: "c1"}, {ColId: "c3"}}},
-			// Still present in SpSchema -> ignored.
-			{Id: "i3", Name: "ix_kept", Unique: false, Keys: []schema.Key{{ColId: "c2"}}},
-			// Disabled in source -> ignored (reported separately via DisabledObjectSkipped).
-			{Id: "i4", Name: "ix_disabled", Unique: false, Keys: []schema.Key{{ColId: "c2"}}},
-			// Promoted UNIQUE index used as PK -> ignored.
-			{Id: "i5", Name: "uq_promoted_pk", Unique: true, Keys: []schema.Key{{ColId: "c5"}}},
-			// Skipped index with no NUMERIC columns -> ignored.
-			{Id: "i6", Name: "ix_code", Unique: false, Keys: []schema.Key{{ColId: "c4"}}},
-			// Missing key column in SpSchema -> ignored.
-			{Id: "i7", Name: "ix_missing_col", Unique: false, Keys: []schema.Key{{ColId: "c_missing"}}},
+			{Id: "i2", Name: "uq_amount_tax", Unique: true, Keys: []schema.Key{{ColId: "c2"}, {ColId: "c3"}}},
+			// User deleted this index in the Web UI (absent from SpSchema AND not in SkippedNumericIndexes) -> must NOT be misreported.
+			{Id: "i_user_deleted", Name: "ix_user_deleted", Unique: false, Keys: []schema.Key{{ColId: "c2"}}},
 		},
-		DisabledIndexes: []string{"ix_disabled"},
 	}
 	conv.SpSchema[tableId] = ddl.CreateTable{
 		Name: "orders",
 		Id:   tableId,
 		ColDefs: map[string]ddl.ColumnDef{
 			"c1": {Id: "c1", Name: "id", T: ddl.Type{Name: ddl.Int64}},
-			"c2": {Id: "c2", Name: "amount", T: ddl.Type{Name: ddl.Numeric}},
+			"c2": {Id: "c2", Name: "amount_renamed", T: ddl.Type{Name: ddl.Numeric}},
 			"c3": {Id: "c3", Name: "tax", T: ddl.Type{Name: ddl.Numeric}},
-			"c4": {Id: "c4", Name: "code", T: ddl.Type{Name: ddl.String, Len: ddl.MaxLength}},
-			"c5": {Id: "c5", Name: "pk_num", T: ddl.Type{Name: ddl.Numeric}},
-		},
-		Indexes: []ddl.CreateIndex{
-			{Id: "i3", Name: "ix_kept", TableId: tableId, Keys: []ddl.IndexKey{{ColId: "c2"}}},
 		},
 	}
-	conv.UniquePKey[tableId] = []string{"c5"}
+	conv.SkippedNumericIndexes = map[string][]internal.SkippedNumericIndex{
+		tableId: {
+			// Resolves current Spanner column name via ColumnIds (survives UI rename).
+			{Id: "i1", Name: "ix_amount", Unique: false, ColumnIds: []string{"c2"}, Columns: []string{"amount"}},
+			// Composite UNIQUE index with multiple NUMERIC columns.
+			{Id: "i2", Name: "uq_amount_tax", Unique: true, ColumnIds: []string{"c2", "c3"}, Columns: []string{"amount", "tax"}},
+			// Fallback to Columns snapshot when ColumnIds are missing from SpSchema.
+			{Id: "i3", Name: "ix_fallback", Unique: false, ColumnIds: []string{"c_missing"}, Columns: []string{"legacy_amt"}},
+			// Empty columns entry -> ignored.
+			{Id: "i4", Name: "ix_empty", Unique: false},
+		},
+	}
 
 	got := skippedPGNumericIndexIssues(conv, tableId)
 	expected := []Issue{
 		{
 			Category:    IssueDB[internal.NumericIndexNotSupported].Category,
-			Description: "Table 'orders': Index 'ix_amount' on column(s) 'amount' was skipped because " + IssueDB[internal.NumericIndexNotSupported].Brief,
+			Description: "Table 'orders': Index 'ix_amount' on column(s) 'amount_renamed' was skipped because " + IssueDB[internal.NumericIndexNotSupported].Brief,
 		},
 		{
 			Category:    IssueDB[internal.NumericIndexNotSupported].Category,
-			Description: "Table 'orders': UNIQUE index 'uq_amount_tax' on column(s) 'amount, tax' was skipped because " + IssueDB[internal.NumericIndexNotSupported].Brief,
+			Description: "Table 'orders': UNIQUE index 'uq_amount_tax' on column(s) 'amount_renamed, tax' was skipped because " + IssueDB[internal.NumericIndexNotSupported].Brief,
+		},
+		{
+			Category:    IssueDB[internal.NumericIndexNotSupported].Category,
+			Description: "Table 'orders': Index 'ix_fallback' on column(s) 'legacy_amt' was skipped because " + IssueDB[internal.NumericIndexNotSupported].Brief,
 		},
 	}
 	assert.Equal(t, expected, got)
 }
 
 func TestSkippedIncompatibleFKIssues(t *testing.T) {
-	buildConv := func(dialect string) *internal.Conv {
-		conv := internal.MakeConv()
-		conv.SpDialect = dialect
-
-		conv.SpSchema["parent"] = ddl.CreateTable{
-			Name: "parents",
-			Id:   "parent",
-			ColDefs: map[string]ddl.ColumnDef{
-				"p_num": {Id: "p_num", Name: "id_num", T: ddl.Type{Name: ddl.Numeric}},
-				"p_int": {Id: "p_int", Name: "id_int", T: ddl.Type{Name: ddl.Int64}},
-				"p_str": {Id: "p_str", Name: "code", T: ddl.Type{Name: ddl.String, Len: 50}},
+	conv := internal.MakeConv()
+	conv.SpDialect = constants.DIALECT_POSTGRESQL
+	conv.SrcSchema["child"] = schema.Table{
+		Name: "children",
+		Id:   "child",
+		ForeignKeys: []schema.ForeignKey{
+			// User-deleted FK absent from SpSchema and SkippedForeignKeys -> must NOT be misreported.
+			{Id: "fk_user_deleted", Name: "fk_user_deleted", ColIds: []string{"c_int"}, ReferTableId: "parent", ReferColumnIds: []string{"p_num"}},
+		},
+	}
+	conv.SpSchema["child"] = ddl.CreateTable{
+		Name: "children",
+		Id:   "child",
+	}
+	conv.SkippedForeignKeys = map[string][]internal.SkippedForeignKey{
+		"child": {
+			{
+				Id:      "fk1",
+				Name:    "fk_type_mismatch",
+				Reasons: []string{"column 'p_id' (INT8) does not match referenced column 'parents.id_num' (NUMERIC)"},
 			},
-		}
-		conv.SrcSchema["child"] = schema.Table{
-			Name: "children",
-			Id:   "child",
-			ForeignKeys: []schema.ForeignKey{
-				// Type mismatch: INT64/INT8 vs NUMERIC -> reported.
-				{Id: "fk1", Name: "fk_type_mismatch", ColIds: []string{"c_int"}, ReferTableId: "parent", ReferColumnIds: []string{"p_num"}},
-				// Array-ness mismatch: ARRAY<INT64> vs INT64 -> reported.
-				{Id: "fk2", Name: "fk_array_mismatch", ColIds: []string{"c_int_arr"}, ReferTableId: "parent", ReferColumnIds: []string{"p_int"}},
-				// NUMERIC -> NUMERIC: compatible in GoogleSQL, unsupported in PG -> reported only in PG.
-				{Id: "fk3", Name: "fk_pg_numeric", ColIds: []string{"c_num"}, ReferTableId: "parent", ReferColumnIds: []string{"p_num"}},
-				// Composite FK with two incompatible columns -> both reasons joined with "; ".
-				{Id: "fk4", Name: "fk_composite", ColIds: []string{"c_int", "c_num"}, ReferTableId: "parent", ReferColumnIds: []string{"p_num", "p_int"}},
-				// Still present in SpSchema -> ignored.
-				{Id: "fk5", Name: "fk_kept", ColIds: []string{"c_int"}, ReferTableId: "parent", ReferColumnIds: []string{"p_num"}},
-				// Disabled in source -> ignored.
-				{Id: "fk6", Name: "fk_disabled", ColIds: []string{"c_int"}, ReferTableId: "parent", ReferColumnIds: []string{"p_num"}},
-				// Missing parent table -> ignored.
-				{Id: "fk7", Name: "fk_missing_parent", ColIds: []string{"c_int"}, ReferTableId: "missing", ReferColumnIds: []string{"p_int"}},
-				// Mismatched column list length -> ignored.
-				{Id: "fk8", Name: "fk_bad_arity", ColIds: []string{"c_int", "c_num"}, ReferTableId: "parent", ReferColumnIds: []string{"p_int"}},
-				// Missing child column -> ignored.
-				{Id: "fk9", Name: "fk_missing_col", ColIds: []string{"c_missing"}, ReferTableId: "parent", ReferColumnIds: []string{"p_int"}},
-				// Compatible same-type different-length FK (STRING(10) -> STRING(50)) -> ignored.
-				{Id: "fk10", Name: "fk_diff_len", ColIds: []string{"c_str"}, ReferTableId: "parent", ReferColumnIds: []string{"p_str"}},
+			{
+				Id:   "fk2",
+				Name: "fk_composite",
+				Reasons: []string{
+					"column 'p_id' (INT8) does not match referenced column 'parents.id_num' (NUMERIC)",
+					"Spanner PostgreSQL does not support foreign keys on NUMERIC column 'p_num' referencing 'parents.id_num'",
+				},
 			},
-			DisabledForeignKeys: []string{"fk_disabled"},
-		}
-		conv.SpSchema["child"] = ddl.CreateTable{
-			Name: "children",
-			Id:   "child",
-			ColDefs: map[string]ddl.ColumnDef{
-				"c_int":     {Id: "c_int", Name: "p_id", T: ddl.Type{Name: ddl.Int64}},
-				"c_int_arr": {Id: "c_int_arr", Name: "p_ids", T: ddl.Type{Name: ddl.Int64, IsArray: true}},
-				"c_num":     {Id: "c_num", Name: "p_num", T: ddl.Type{Name: ddl.Numeric}},
-				"c_str":     {Id: "c_str", Name: "p_code", T: ddl.Type{Name: ddl.String, Len: 10}},
-			},
-			ForeignKeys: []ddl.Foreignkey{
-				{Id: "fk5", Name: "fk_kept", ColIds: []string{"c_int"}, ReferTableId: "parent", ReferColumnIds: []string{"p_num"}},
-			},
-		}
-		return conv
+			// Empty reasons entry -> ignored.
+			{Id: "fk3", Name: "fk_empty"},
+		},
 	}
 
-	t.Run("GoogleSQL", func(t *testing.T) {
-		got := skippedIncompatibleFKIssues(buildConv(constants.DIALECT_GOOGLESQL), "child")
-		expected := []Issue{
-			{
-				Category:    IssueDB[internal.ForeignKeyTypeMismatch].Category,
-				Description: "Table 'children': Foreign Key 'fk_type_mismatch' was skipped because column 'p_id' (INT64) does not match referenced column 'parents.id_num' (NUMERIC)",
-			},
-			{
-				Category:    IssueDB[internal.ForeignKeyTypeMismatch].Category,
-				Description: "Table 'children': Foreign Key 'fk_array_mismatch' was skipped because column 'p_ids' (ARRAY<INT64>) does not match referenced column 'parents.id_int' (INT64)",
-			},
-			{
-				Category:    IssueDB[internal.ForeignKeyTypeMismatch].Category,
-				Description: "Table 'children': Foreign Key 'fk_composite' was skipped because column 'p_id' (INT64) does not match referenced column 'parents.id_num' (NUMERIC); column 'p_num' (NUMERIC) does not match referenced column 'parents.id_int' (INT64)",
-			},
-		}
-		assert.Equal(t, expected, got)
-	})
-
-	t.Run("PostgreSQL", func(t *testing.T) {
-		got := skippedIncompatibleFKIssues(buildConv(constants.DIALECT_POSTGRESQL), "child")
-		expected := []Issue{
-			{
-				Category:    IssueDB[internal.ForeignKeyTypeMismatch].Category,
-				Description: "Table 'children': Foreign Key 'fk_type_mismatch' was skipped because column 'p_id' (INT8) does not match referenced column 'parents.id_num' (NUMERIC)",
-			},
-			{
-				Category:    IssueDB[internal.ForeignKeyTypeMismatch].Category,
-				Description: "Table 'children': Foreign Key 'fk_array_mismatch' was skipped because column 'p_ids' (VARCHAR(2621440)) does not match referenced column 'parents.id_int' (INT8)",
-			},
-			{
-				Category:    IssueDB[internal.ForeignKeyTypeMismatch].Category,
-				Description: "Table 'children': Foreign Key 'fk_pg_numeric' was skipped because Spanner PostgreSQL does not support foreign keys on NUMERIC column 'p_num' referencing 'parents.id_num'",
-			},
-			{
-				Category:    IssueDB[internal.ForeignKeyTypeMismatch].Category,
-				Description: "Table 'children': Foreign Key 'fk_composite' was skipped because column 'p_id' (INT8) does not match referenced column 'parents.id_num' (NUMERIC); column 'p_num' (NUMERIC) does not match referenced column 'parents.id_int' (INT8)",
-			},
-		}
-		assert.Equal(t, expected, got)
-	})
+	got := skippedIncompatibleFKIssues(conv, "child")
+	expected := []Issue{
+		{
+			Category:    IssueDB[internal.ForeignKeyTypeMismatch].Category,
+			Description: "Table 'children': Foreign Key 'fk_type_mismatch' was skipped because column 'p_id' (INT8) does not match referenced column 'parents.id_num' (NUMERIC)",
+		},
+		{
+			Category:    IssueDB[internal.ForeignKeyTypeMismatch].Category,
+			Description: "Table 'children': Foreign Key 'fk_composite' was skipped because column 'p_id' (INT8) does not match referenced column 'parents.id_num' (NUMERIC); Spanner PostgreSQL does not support foreign keys on NUMERIC column 'p_num' referencing 'parents.id_num'",
+		},
+	}
+	assert.Equal(t, expected, got)
 }
 
 func TestBuildTableReportBody_SkippedNumericIndexAndIncompatibleFK(t *testing.T) {
@@ -335,13 +276,6 @@ func TestBuildTableReportBody_SkippedNumericIndexAndIncompatibleFK(t *testing.T)
 		conv := internal.MakeConv()
 		conv.SpDialect = dialect
 
-		conv.SpSchema["parent"] = ddl.CreateTable{
-			Name: "parents",
-			Id:   "parent",
-			ColDefs: map[string]ddl.ColumnDef{
-				"p1": {Id: "p1", Name: "id", T: ddl.Type{Name: ddl.String, Len: ddl.MaxLength}},
-			},
-		}
 		srcChild := schema.Table{
 			Name:   "children",
 			Id:     "child",
@@ -350,12 +284,6 @@ func TestBuildTableReportBody_SkippedNumericIndexAndIncompatibleFK(t *testing.T)
 				"c1": {Id: "c1", Name: "id", Type: schema.Type{Name: "int"}},
 				"c2": {Id: "c2", Name: "amount", Type: schema.Type{Name: "numeric"}},
 				"c3": {Id: "c3", Name: "parent_id", Type: schema.Type{Name: "int"}},
-			},
-			Indexes: []schema.Index{
-				{Id: "i1", Name: "ix_amount", Keys: []schema.Key{{ColId: "c2"}}},
-			},
-			ForeignKeys: []schema.ForeignKey{
-				{Id: "fk1", Name: "fk_parent", ColIds: []string{"c3"}, ReferTableId: "parent", ReferColumnIds: []string{"p1"}},
 			},
 		}
 		spChild := ddl.CreateTable{
@@ -370,6 +298,12 @@ func TestBuildTableReportBody_SkippedNumericIndexAndIncompatibleFK(t *testing.T)
 		}
 		conv.SrcSchema["child"] = srcChild
 		conv.SpSchema["child"] = spChild
+		conv.SkippedNumericIndexes = map[string][]internal.SkippedNumericIndex{
+			"child": {{Id: "i1", Name: "ix_amount", ColumnIds: []string{"c2"}, Columns: []string{"amount"}}},
+		}
+		conv.SkippedForeignKeys = map[string][]internal.SkippedForeignKey{
+			"child": {{Id: "fk1", Name: "fk_parent", Reasons: []string{"column 'parent_id' does not match referenced column 'parents.id'"}}},
+		}
 
 		var issues []Issue
 		for _, body := range buildTableReportBody(conv, "child", map[string][]internal.SchemaIssue{}, spChild, srcChild, nil, nil, tableLevelIssues) {
@@ -385,7 +319,6 @@ func TestBuildTableReportBody_SkippedNumericIndexAndIncompatibleFK(t *testing.T)
 		assert.Contains(t, got[0].Description, "Index 'ix_amount' on column(s) 'amount'")
 		assert.Equal(t, IssueDB[internal.ForeignKeyTypeMismatch].Category, got[1].Category)
 		assert.Contains(t, got[1].Description, "Foreign Key 'fk_parent'")
-		assert.Contains(t, got[1].Description, "(INT8)")
 	})
 
 	t.Run("GoogleSQL emits skipped FK warning but not PG numeric index warning", func(t *testing.T) {
@@ -393,7 +326,6 @@ func TestBuildTableReportBody_SkippedNumericIndexAndIncompatibleFK(t *testing.T)
 		assert.Len(t, got, 1)
 		assert.Equal(t, IssueDB[internal.ForeignKeyTypeMismatch].Category, got[0].Category)
 		assert.Contains(t, got[0].Description, "Foreign Key 'fk_parent'")
-		assert.Contains(t, got[0].Description, "(INT64)")
 	})
 
 	t.Run("Absent table-level issues emit neither warning", func(t *testing.T) {

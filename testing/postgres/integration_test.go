@@ -37,6 +37,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/api/iterator"
 	databasepb "google.golang.org/genproto/googleapis/spanner/admin/database/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -696,10 +698,17 @@ func TestIntegration_PGDUMP_NumericFKAndIndexes(t *testing.T) {
 
 			args := fmt.Sprintf("schema-and-data -prefix %s -source=postgres -target-profile='instance=%s,dbName=%s,project=%s,dialect=%s' < %s",
 				filePrefix, instanceID, dbName, projectID, tc.dialect, dumpFilePath)
+			// Register cleanup before RunCommand so a failure after CreateDatabase does not leak the DB.
+			defer func() {
+				dropCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+				if err := databaseAdmin.DropDatabase(dropCtx, &databasepb.DropDatabaseRequest{Database: dbURI}); err != nil && status.Code(err) != codes.NotFound {
+					t.Errorf("failed to drop testing database %v: %v", dbURI, err)
+				}
+			}()
 			if err := common.RunCommand(args, projectID); err != nil {
 				t.Fatal(err)
 			}
-			defer dropDatabase(t, dbURI)
 
 			checkNumericFKAndIndexResults(t, dbURI, filePrefix, tc.wantPricesIndexInDB, tc.wantSkippedIndexReport)
 		})
