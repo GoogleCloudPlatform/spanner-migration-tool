@@ -512,7 +512,7 @@ func TestUploadFile_ConfinedToUploadDir(t *testing.T) {
 	}
 }
 
-func TestGetSourceAndTargetProfiles_ShardedOracleAndSQLServer(t *testing.T) {
+func TestGetSourceProfileForShardedMigrations_OracleAndSQLServer(t *testing.T) {
 	origState := *session.GetSessionState()
 	defer func() {
 		*session.GetSessionState() = origState
@@ -628,5 +628,25 @@ func TestShardedValidationRejectsUnsupportedDrivers(t *testing.T) {
 		databaseConnection(rr, req)
 		assert.Equal(t, http.StatusBadRequest, rr.Code)
 		assert.Contains(t, rr.Body.String(), "MySQL, Oracle, and SQL Server")
+	})
+
+	t.Run("loadSession propagates IsSharded from session file", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Chdir(tmpDir)
+		uploadDir := constants.UPLOAD_FILE_DIR
+		require.NoError(t, os.MkdirAll(uploadDir, 0755))
+
+		shardedSessionJSON := `{"DatabaseType":"oracle","SpDialect":"google_standard_sql","IsSharded":true}`
+		require.NoError(t, os.WriteFile(filepath.Join(uploadDir, "sharded_session.json"), []byte(shardedSessionJSON), 0600))
+
+		session.GetSessionState().IsSharded = false
+		body, err := json.Marshal(session.SessionParams{Driver: constants.ORACLE, FilePath: "sharded_session.json"})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/convert/session", bytes.NewReader(body))
+		rr := httptest.NewRecorder()
+		loadSession(rr, req)
+
+		assert.Equal(t, http.StatusOK, rr.Code)
+		assert.True(t, session.GetSessionState().IsSharded)
 	})
 }

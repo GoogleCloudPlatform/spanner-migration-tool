@@ -1339,8 +1339,25 @@ func hasShardIdPrimaryKeyRule() (bool, bool) {
 	sessionState := session.GetSessionState()
 	for _, rule := range sessionState.Conv.Rules {
 		if rule.Type == constants.AddShardIdPrimaryKey {
-			v := rule.Data.(types.ShardIdPrimaryKey)
-			return true, v.AddedAtTheStart
+			switch v := rule.Data.(type) {
+			case types.ShardIdPrimaryKey:
+				return true, v.AddedAtTheStart
+			case *types.ShardIdPrimaryKey:
+				if v != nil {
+					return true, v.AddedAtTheStart
+				}
+				return true, false
+			default:
+				d, err := json.Marshal(rule.Data)
+				if err != nil {
+					return false, false
+				}
+				var shardIdPrimaryKey types.ShardIdPrimaryKey
+				if err := json.Unmarshal(d, &shardIdPrimaryKey); err != nil {
+					return false, false
+				}
+				return true, shardIdPrimaryKey.AddedAtTheStart
+			}
 		}
 	}
 	return false, false
