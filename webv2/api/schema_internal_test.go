@@ -133,6 +133,12 @@ func TestHasShardIdPrimaryKeyRule(t *testing.T) {
 			wantAtStart: false,
 		},
 		{
+			name:        "malformed rule skipped and subsequent valid rule decoded",
+			rules:       []internal.Rule{{Type: constants.AddShardIdPrimaryKey, Data: (*types.ShardIdPrimaryKey)(nil)}, {Type: constants.AddShardIdPrimaryKey, Data: make(chan int)}, {Type: constants.AddShardIdPrimaryKey, Data: map[string]interface{}{"AddedAtTheStart": "not-a-bool"}}, {Type: constants.AddShardIdPrimaryKey, Data: map[string]interface{}{"AddedAtTheStart": true}}},
+			wantFound:   true,
+			wantAtStart: true,
+		},
+		{
 			name:        "no shard id rule present",
 			rules:       []internal.Rule{{Type: constants.GlobalDataTypeChange}},
 			wantFound:   false,

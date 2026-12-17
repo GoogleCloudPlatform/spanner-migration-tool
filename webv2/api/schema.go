@@ -1335,29 +1335,37 @@ func checkInterleavePrimaryKeyPrefixCondition(tableId string, refTableId string)
 	return ""
 }
 
+func decodeShardIdPrimaryKey(data interface{}) (types.ShardIdPrimaryKey, error) {
+	switch v := data.(type) {
+	case types.ShardIdPrimaryKey:
+		return v, nil
+	case *types.ShardIdPrimaryKey:
+		if v == nil {
+			return types.ShardIdPrimaryKey{}, fmt.Errorf("nil shard id primary key rule data")
+		}
+		return *v, nil
+	default:
+		d, err := json.Marshal(data)
+		if err != nil {
+			return types.ShardIdPrimaryKey{}, err
+		}
+		var shardIdPrimaryKey types.ShardIdPrimaryKey
+		if err := json.Unmarshal(d, &shardIdPrimaryKey); err != nil {
+			return types.ShardIdPrimaryKey{}, err
+		}
+		return shardIdPrimaryKey, nil
+	}
+}
+
 func hasShardIdPrimaryKeyRule() (bool, bool) {
 	sessionState := session.GetSessionState()
 	for _, rule := range sessionState.Conv.Rules {
 		if rule.Type == constants.AddShardIdPrimaryKey {
-			switch v := rule.Data.(type) {
-			case types.ShardIdPrimaryKey:
-				return true, v.AddedAtTheStart
-			case *types.ShardIdPrimaryKey:
-				if v != nil {
-					return true, v.AddedAtTheStart
-				}
-				return true, false
-			default:
-				d, err := json.Marshal(rule.Data)
-				if err != nil {
-					return false, false
-				}
-				var shardIdPrimaryKey types.ShardIdPrimaryKey
-				if err := json.Unmarshal(d, &shardIdPrimaryKey); err != nil {
-					return false, false
-				}
-				return true, shardIdPrimaryKey.AddedAtTheStart
+			shardIdPrimaryKey, err := decodeShardIdPrimaryKey(rule.Data)
+			if err != nil {
+				continue
 			}
+			return true, shardIdPrimaryKey.AddedAtTheStart
 		}
 	}
 	return false, false

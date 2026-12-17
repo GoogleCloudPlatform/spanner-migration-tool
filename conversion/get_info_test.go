@@ -18,10 +18,12 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/profiles"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/sources/mysql"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/sources/oracle"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/sources/sqlserver"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/spanner/writer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 )
@@ -113,4 +115,37 @@ func TestGetInfoSchemaForShard(t *testing.T) {
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "not supported for sharded migration")
 	})
+
+	for _, driver := range []string{constants.MYSQL, constants.ORACLE, constants.SQLSERVER} {
+		t.Run("invalid connection params for "+driver, func(t *testing.T) {
+			mockGetInfo := &MockGetInfo{}
+			invalidShard := profiles.DirectConnectionConfig{Host: "", User: "u", Password: "p", DbName: ""}
+			_, err := gi.getInfoSchemaForShard("proj-1", invalidShard, driver, targetProfile, &profiles.SourceProfileDialectImpl{}, mockGetInfo)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "cannot parse connection configuration for shard")
+		})
+	}
+}
+
+func TestDataFromDatabaseForBulkMigration_RejectsNonMySQL(t *testing.T) {
+	dd := &DataFromDatabaseImpl{}
+	for _, driver := range []string{constants.ORACLE, constants.SQLSERVER} {
+		t.Run(driver, func(t *testing.T) {
+			sp := profiles.SourceProfile{
+				Driver: driver,
+				Ty:     profiles.SourceProfileTypeConfig,
+				Config: profiles.SourceProfileConfig{
+					ConfigType: constants.BULK_MIGRATION,
+					ShardConfigurationBulk: profiles.ShardConfigurationBulk{
+						DataShards: []profiles.DirectConnectionConfig{
+							{DataShardId: "s1", Host: "127.0.0.1", Port: "1521", User: "u", Password: "p", DbName: "db"},
+						},
+					},
+				},
+			}
+			_, err := dd.dataFromDatabaseForBulkMigration("proj-1", sp, profiles.TargetProfile{}, writer.BatchWriterConfig{}, internal.MakeConv(), nil, &MockGetInfo{}, nil)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "sharded data migration is currently only supported for MySQL")
+		})
+	}
 }

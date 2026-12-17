@@ -238,6 +238,33 @@ func TestNewSourceProfileFile(t *testing.T) {
 
 func TestNewSourceProfileConfigFile(t *testing.T) {
 	type validationFn func(SourceProfileConfig)
+	oracleCfgPath := filepath.Join(t.TempDir(), "oracle_shard_bulk.cfg")
+	oracleCfgJSON := `{
+		"configType": "bulk",
+		"shardConfigurationBulk": {
+			"schemaSource": {
+				"host": "127.0.0.1",
+				"user": "ADMIN",
+				"password": "secret",
+				"port": "1521",
+				"dbName": "XEPDB1",
+				"schema": "APP_SCHEMA"
+			},
+			"dataShards": [
+				{
+					"dataShardId": "ora-shard-1",
+					"host": "127.0.0.1",
+					"user": "ADMIN",
+					"password": "secret",
+					"port": "1521",
+					"dbName": "XEPDB1",
+					"schema": "SHARD1_SCHEMA"
+				}
+			]
+		}
+	}`
+	assert.NoError(t, os.WriteFile(oracleCfgPath, []byte(oracleCfgJSON), 0600))
+
 	testCases := []struct {
 		name          string
 		source        string
@@ -267,14 +294,16 @@ func TestNewSourceProfileConfigFile(t *testing.T) {
 			},
 		},
 		{
-			name:          "bulk config for oracle",
+			name:          "bulk config for oracle with explicit schema",
 			source:        "oracle",
-			path:          filepath.Join("..", "test_data", "mysql_shard_bulk.cfg"),
+			path:          oracleCfgPath,
 			errorExpected: false,
 			validationFn: func(spc SourceProfileConfig) {
 				assert.Equal(t, constants.BULK_MIGRATION, spc.ConfigType)
-				assert.NotEmpty(t, spc.ShardConfigurationBulk.SchemaSource.DbName)
+				assert.Equal(t, "XEPDB1", spc.ShardConfigurationBulk.SchemaSource.DbName)
+				assert.Equal(t, "APP_SCHEMA", spc.ShardConfigurationBulk.SchemaSource.Schema)
 				assert.Len(t, spc.ShardConfigurationBulk.DataShards, 1)
+				assert.Equal(t, "SHARD1_SCHEMA", spc.ShardConfigurationBulk.DataShards[0].Schema)
 			},
 		},
 		{
@@ -483,6 +512,18 @@ func TestNewSourceProfileConnectionSqlServer(t *testing.T) {
 		}, &g)
 		assert.NoError(t, err)
 		assert.Equal(t, "shard-password", conn.Pwd)
+	})
+
+	t.Run("empty password falls back to MSSQL_SA_PASSWORD", func(t *testing.T) {
+		t.Setenv("MSSQL_SA_PASSWORD", "env-password")
+		sourceProfileDialect := SourceProfileDialectImpl{}
+		g := GetUtilInfoMock{}
+		setGetInfoMockValues(&g)
+		conn, err := sourceProfileDialect.NewSourceProfileConnectionSqlServer(map[string]string{
+			"host": "a", "user": "sa", "dbName": "shard1", "port": "1433",
+		}, &g)
+		assert.NoError(t, err)
+		assert.Equal(t, "env-password", conn.Pwd)
 	})
 }
 
@@ -1246,6 +1287,18 @@ func TestNewSourceProfile(t *testing.T) {
 		res, err := NewSourceProfile("config=shard.cfg", "oracle", &n)
 		assert.NoError(t, err)
 		assert.Equal(t, SourceProfileType(SourceProfileTypeConfig), res.Ty)
+	})
+
+	t.Run("piped stdin without explicit file or config returns file profile", func(t *testing.T) {
+		origPiped := filePipedToStdin
+		filePipedToStdin = func() bool { return true }
+		defer func() { filePipedToStdin = origPiped }()
+
+		n := MockNewSourceProfile{}
+		n.On("NewSourceProfileFile").Return(SourceProfileFile{Format: "dump"})
+		res, err := NewSourceProfile("", "mysql", &n)
+		assert.NoError(t, err)
+		assert.Equal(t, SourceProfileType(SourceProfileTypeFile), res.Ty)
 	})
 }
 

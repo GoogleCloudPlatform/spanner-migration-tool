@@ -31,7 +31,7 @@ In this connection mechanism the user needs to first select the type of source d
 
 ### Sharded migrations
 
-Spanner migration tool supports sharded database migrations for MySQL, Oracle, and SQL Server source databases. The procedure to connect to the source database is identical to a non-sharded migration, with minor differences:
+Spanner migration tool supports sharded database migrations for MySQL (schema and data) and for Oracle and SQL Server (schema migration only). The procedure to connect to the source database is identical to a non-sharded migration, with minor differences:
 
 1. Select `MySQL`, `Oracle`, or `SQLServer` as the source database.
 2. Select `Yes` in the form field for this migration being a sharded migration.

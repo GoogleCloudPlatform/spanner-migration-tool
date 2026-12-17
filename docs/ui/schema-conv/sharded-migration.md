@@ -12,7 +12,7 @@ nav_order: 9
 When a sharded migration is selected by the user in the [connect to database](../connect-source.md#connect-to-database) page, SMT automatically makes some changes to the converted Spanner schema for performing sharded migrations.
 
 {: .note }
-Sharded migrations are supported for `MySQL`, `Oracle`, and `SQL Server`.
+Sharded migrations are supported for `MySQL` (schema and data) and for `Oracle` and `SQL Server` (schema migration only).
 
 <details open markdown="block">
   <summary>

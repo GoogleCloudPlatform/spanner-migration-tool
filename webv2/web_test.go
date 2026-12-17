@@ -160,6 +160,7 @@ func TestSetSourceDBDetailsForDirectConnectCassandra(t *testing.T) {
 		assert.Equal(t, "test_keyspace", sessionState.DbName)
 		assert.Equal(t, mockMetadata, sessionState.KeyspaceMetadata)
 		assert.Equal(t, "127.0.0.1", sessionState.SourceDBConnDetails.Host)
+		assert.Equal(t, "test_keyspace", sessionState.SourceDBConnDetails.Database)
 		mockClient.AssertExpectations(t)
 	})
 
@@ -649,4 +650,71 @@ func TestShardedValidationRejectsUnsupportedDrivers(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rr.Code)
 		assert.True(t, session.GetSessionState().IsSharded)
 	})
+
+	t.Run("migrate rejects sharded data modes for oracle and sqlserver", func(t *testing.T) {
+		for _, driver := range []string{constants.ORACLE, constants.SQLSERVER} {
+			for _, mode := range []string{helpers.DATA_ONLY, "Schema And Data"} {
+				sessionState := session.GetSessionState()
+				sessionState.Conv = internal.MakeConv()
+				sessionState.Driver = driver
+				sessionState.IsSharded = true
+
+				body, _ := json.Marshal(types.MigrationDetails{
+					IsSharded:     true,
+					MigrationType: constants.BULK_MIGRATION,
+					MigrationMode: mode,
+				})
+				req := httptest.NewRequest(http.MethodPost, "/Migrate", bytes.NewReader(body))
+				rr := httptest.NewRecorder()
+				migrate(rr, req)
+				assert.Equal(t, http.StatusBadRequest, rr.Code, "driver=%s mode=%s", driver, mode)
+				assert.Contains(t, rr.Body.String(), "sharded data migration is currently only supported for MySQL")
+			}
+		}
+	})
+
+	t.Run("setShardsSourceDBDetailsForBulk rejects non-mysql drivers", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			sessionDriver string
+			configDriver  string
+		}{
+			{name: "explicit oracle driver", sessionDriver: constants.ORACLE, configDriver: constants.ORACLE},
+			{name: "explicit sqlserver driver", sessionDriver: constants.SQLSERVER, configDriver: constants.SQLSERVER},
+			{name: "empty config driver falls back to session oracle driver", sessionDriver: constants.ORACLE, configDriver: ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				session.GetSessionState().Driver = tc.sessionDriver
+				body, _ := json.Marshal(types.DriverConfigs{
+					DbConfigs: []types.DriverConfig{
+						{Driver: tc.configDriver, Host: "127.0.0.1", Port: "1521", User: "u", Password: "p", Database: "XEPDB1", DataShardId: "s1"},
+					},
+				})
+				req := httptest.NewRequest(http.MethodPost, "/SetShardsSourceDBDetailsForBulk", bytes.NewReader(body))
+				rr := httptest.NewRecorder()
+				setShardsSourceDBDetailsForBulk(rr, req)
+				assert.Equal(t, http.StatusBadRequest, rr.Code)
+				assert.Contains(t, rr.Body.String(), "sharded data migration is currently only supported for MySQL")
+			})
+		}
+	})
+}
+
+func TestBuildDirectConnectSourceProfileString_NonShardedOracle(t *testing.T) {
+	conn := session.SourceDBConnDetails{
+		Host:     "127.0.0.1",
+		Port:     "1521",
+		User:     "APP_USER",
+		Password: "secret",
+		Database: "XEPDB1",
+	}
+	got := buildDirectConnectSourceProfileString(conn, "APP_USER")
+	assert.Contains(t, got, `"dbName=XEPDB1"`)
+	assert.Contains(t, got, `"user=APP_USER"`)
+
+	// Falls back to sessionState.DbName when Database is unset (e.g., legacy restored state).
+	conn.Database = ""
+	gotFallback := buildDirectConnectSourceProfileString(conn, "FALLBACK_DB")
+	assert.Contains(t, gotFallback, `"dbName=FALLBACK_DB"`)
 }
