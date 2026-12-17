@@ -16,6 +16,7 @@ import (
 	cc "github.com/GoogleCloudPlatform/spanner-migration-tool/accessors/clients/cassandra"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/profiles"
 	helpers "github.com/GoogleCloudPlatform/spanner-migration-tool/webv2/helpers"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/webv2/session"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/webv2/types"
@@ -509,4 +510,114 @@ func TestUploadFile_ConfinedToUploadDir(t *testing.T) {
 			assert.Equal(t, "KEEP_ME", string(content))
 		})
 	}
+}
+
+func TestGetSourceAndTargetProfiles_ShardedOracleAndSQLServer(t *testing.T) {
+	origState := *session.GetSessionState()
+	defer func() {
+		*session.GetSessionState() = origState
+	}()
+
+	for _, tc := range []struct {
+		name         string
+		driver       string
+		dbName       string
+		connDatabase string
+		user         string
+		port         string
+	}{
+		{
+			name:         "sharded oracle schema-only preserves service name over username",
+			driver:       constants.ORACLE,
+			dbName:       "SHARD1_USER",
+			connDatabase: "XEPDB1",
+			user:         "SHARD1_USER",
+			port:         "1521",
+		},
+		{
+			name:         "sharded sqlserver schema-only",
+			driver:       constants.SQLSERVER,
+			dbName:       "Shard1DB",
+			connDatabase: "Shard1DB",
+			user:         "sa",
+			port:         "1433",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			t.Chdir(tmpDir)
+
+			sessionState := session.GetSessionState()
+			sessionState.Conv = internal.MakeConv()
+			sessionState.Driver = tc.driver
+			sessionState.DbName = tc.dbName
+			sessionState.Dialect = constants.DIALECT_GOOGLESQL
+			sessionState.IsSharded = true
+			sessionState.SpannerProjectId = "test-project"
+			sessionState.SpannerInstanceID = "test-instance"
+			sessionState.SourceDBConnDetails = session.SourceDBConnDetails{
+				Host:           "127.0.0.1",
+				Port:           tc.port,
+				User:           tc.user,
+				Password:       "secret",
+				Database:       tc.connDatabase,
+				ConnectionType: helpers.DIRECT_CONNECT_MODE,
+			}
+			sessionState.ShardedDbConnDetails = nil
+
+			details := types.MigrationDetails{
+				TargetDetails: types.TargetDetails{TargetDB: "test-spanner-db"},
+				IsSharded:     true,
+				MigrationType: constants.BULK_MIGRATION,
+				MigrationMode: helpers.SCHEMA_ONLY,
+			}
+
+			sourceProfile, _, _, _, err := getSourceAndTargetProfiles(context.Background(), sessionState, details)
+			require.NoError(t, err)
+			assert.Equal(t, tc.driver, sourceProfile.Driver)
+			assert.Equal(t, profiles.SourceProfileType(profiles.SourceProfileTypeConfig), sourceProfile.Ty)
+			assert.Equal(t, constants.BULK_MIGRATION, sourceProfile.Config.ConfigType)
+			assert.Equal(t, tc.connDatabase, sourceProfile.Config.ShardConfigurationBulk.SchemaSource.DbName)
+		})
+	}
+}
+
+func TestShardedValidationRejectsUnsupportedDrivers(t *testing.T) {
+	origState := *session.GetSessionState()
+	defer func() {
+		*session.GetSessionState() = origState
+	}()
+
+	t.Run("databaseConnection rejects sharded postgres", func(t *testing.T) {
+		body, _ := json.Marshal(types.DriverConfig{
+			Driver:    constants.POSTGRES,
+			IsSharded: true,
+			Host:      "127.0.0.1",
+			Port:      "5432",
+			User:      "postgres",
+			Password:  "postgres",
+			Database:  "postgres",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/connect", bytes.NewReader(body))
+		rr := httptest.NewRecorder()
+		databaseConnection(rr, req)
+		assert.Equal(t, http.StatusBadRequest, rr.Code)
+		assert.Contains(t, rr.Body.String(), "MySQL, Oracle, and SQL Server")
+	})
+
+	t.Run("databaseConnection rejects sharded cassandra", func(t *testing.T) {
+		body, _ := json.Marshal(types.DriverConfig{
+			Driver:     constants.CASSANDRA,
+			IsSharded:  true,
+			Host:       "127.0.0.1",
+			Port:       "9042",
+			Database:   "ks",
+			DataCenter: "dc1",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/connect", bytes.NewReader(body))
+		rr := httptest.NewRecorder()
+		databaseConnection(rr, req)
+		assert.Equal(t, http.StatusBadRequest, rr.Code)
+		assert.Contains(t, rr.Body.String(), "MySQL, Oracle, and SQL Server")
+	})
 }
