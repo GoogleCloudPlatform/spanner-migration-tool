@@ -572,8 +572,17 @@ func TestGetSourceAndTargetProfiles_ShardedOracleAndSQLServer(t *testing.T) {
 				MigrationMode: helpers.SCHEMA_ONLY,
 			}
 
-			sourceProfile, _, _, _, err := getSourceAndTargetProfiles(context.Background(), sessionState, details)
+			sourceProfileString, err := getSourceProfileStringForShardedMigrations(sessionState, details)
 			require.NoError(t, err)
+
+			source, err := helpers.GetSourceDatabaseFromDriver(sessionState.Driver)
+			require.NoError(t, err)
+
+			sourceProfile, err := profiles.NewSourceProfile(sourceProfileString, source, &profiles.NewSourceProfileImpl{})
+			require.NoError(t, err)
+			sourceProfile.Driver, err = sourceProfile.ToLegacyDriver(source)
+			require.NoError(t, err)
+
 			assert.Equal(t, tc.driver, sourceProfile.Driver)
 			assert.Equal(t, profiles.SourceProfileType(profiles.SourceProfileTypeConfig), sourceProfile.Ty)
 			assert.Equal(t, constants.BULK_MIGRATION, sourceProfile.Config.ConfigType)
