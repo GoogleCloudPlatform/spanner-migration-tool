@@ -361,9 +361,11 @@ func (spd *SourceProfileDialectImpl) NewSourceProfileConnectionSqlServer(params 
 		ss.Port = "1433"
 	}
 
-	// Try to get admin password from env
-	if saPas := os.Getenv("MSSQL_SA_PASSWORD"); saPas != "" {
-		ss.Pwd = saPas
+	// Try to get admin password from env if not explicitly provided.
+	if ss.Pwd == "" {
+		if saPas := os.Getenv("MSSQL_SA_PASSWORD"); saPas != "" {
+			ss.Pwd = saPas
+		}
 	}
 
 	// If source profile and env do not have password then get password via prompt.
@@ -565,6 +567,7 @@ type DirectConnectionConfig struct {
 	Password    string `json:"password"`
 	Port        string `json:"port"`
 	DbName      string `json:"dbName"`
+	Schema      string `json:"schema,omitempty"`
 }
 
 
@@ -585,8 +588,8 @@ type SourceProfileConfig struct {
 
 func (nsp *NewSourceProfileImpl) NewSourceProfileConfig(source string, path string) (SourceProfileConfig, error) {
 	//given the source, the fact that this 'config=', determine the appropiate object to marshal into
-	switch source {
-	case constants.MYSQL:
+	switch strings.ToLower(source) {
+	case constants.MYSQL, constants.ORACLE, constants.SQLSERVER, "mssql":
 		//load the JSON configuration into file
 		configFile, err := ioutil.ReadFile(path)
 		if err != nil {
@@ -597,7 +600,7 @@ func (nsp *NewSourceProfileImpl) NewSourceProfileConfig(source string, path stri
 		err = json.Unmarshal(configFile, &sourceProfileConfig)
 		return sourceProfileConfig, err
 	default:
-		return SourceProfileConfig{}, fmt.Errorf("sharded migrations are currrently only supported for MySQL databases")
+		return SourceProfileConfig{}, fmt.Errorf("sharded migrations are currently only supported for MySQL, Oracle, and SQL Server databases")
 	}
 }
 
@@ -690,8 +693,12 @@ func (src SourceProfile) ToLegacyDriver(source string) (string, error) {
 			switch strings.ToLower(source) {
 			case constants.MYSQL:
 				return constants.MYSQL, nil
+			case constants.ORACLE:
+				return constants.ORACLE, nil
+			case constants.SQLSERVER, "mssql":
+				return constants.SQLSERVER, nil
 			default:
-				return "", fmt.Errorf("specifying source-profile using config for non-mysql databases not implemented")
+				return "", fmt.Errorf("specifying source-profile using config is only supported for MySQL, Oracle, and SQL Server databases")
 			}
 		}
 	case SourceProfileTypeCsv:
@@ -729,15 +736,18 @@ func NewSourceProfile(s string, source string, n NewSourceProfileInterface) (Sou
 		return SourceProfile{Ty: SourceProfileTypeCsv, Csv: NewSourceProfileCsv(params)}, nil
 	}
 
-	if _, ok := params["file"]; ok || filePipedToStdin() {
+	if _, ok := params["file"]; ok {
+		profile := n.NewSourceProfileFile(params)
+		return SourceProfile{Ty: SourceProfileTypeFile, File: profile}, nil
+	} else if file, ok := params["config"]; ok {
+		config, err := n.NewSourceProfileConfig(strings.ToLower(source), file)
+		return SourceProfile{Ty: SourceProfileTypeConfig, Config: config}, err
+	} else if filePipedToStdin() {
 		profile := n.NewSourceProfileFile(params)
 		return SourceProfile{Ty: SourceProfileTypeFile, File: profile}, nil
 	} else if format, ok := params["format"]; ok {
 		// File is not passed in from stdin or specified using "file" flag.
 		return SourceProfile{Ty: SourceProfileTypeFile}, fmt.Errorf("file not specified, but format set to %v", format)
-	} else if file, ok := params["config"]; ok {
-		config, err := n.NewSourceProfileConfig(strings.ToLower(source), file)
-		return SourceProfile{Ty: SourceProfileTypeConfig, Config: config}, err
 	} else if _, ok := params["instance"]; ok {
 		conn, err := n.NewSourceProfileConnectionCloudSQL(source, params, &SourceProfileDialectImpl{})
 		return SourceProfile{Ty: SourceProfileTypeCloudSQL, ConnCloudSQL: conn}, err
