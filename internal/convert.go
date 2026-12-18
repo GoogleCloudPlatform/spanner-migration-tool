@@ -221,6 +221,8 @@ const (
 	ForeignKeyTypeMismatch
 	IdentityOptionsNotMigrated
 	CollationNotMigrated
+	MaskingNotMigrated
+	TemporalTableNotMigrated
 )
 
 const (
