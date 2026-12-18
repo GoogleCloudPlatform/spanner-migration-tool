@@ -8,122 +8,156 @@ description: This skill provides comprehensive architectural instructions for ag
 
 ## Overview
 Adding a new database requires two main phases:
-1. **Backend Engine**: Implementing the logic to read the source schema and translate its data types to Cloud Spanner types.
-2. **End-to-End Integration**: Wiring the new engine into SMT’s connection profiles, API routes, telemetry, protobuf state, and Angular UI.
+1. **Backend Engine**: Implementing schema extraction, expression normalization, data-type translation, warnings, and (when in scope) data migration to Cloud Spanner.
+2. **End-to-End Integration**: Wiring the new engine into SMT's connection profiles, API routes, telemetry, protobuf state, Angular UI, sharding (when in scope), and documentation.
 
 > [!TIP]
-> **Incremental Validation (Fail Fast)**: Always run `go build ./...` and `go test ./...` incrementally after implementing new components, rather than waiting for Phase 3. This catches test suite panics (like forgetting `flag.Parse()` calls before `testing.Short()`) before they cascade into the final deliverable!
+> **Incremental Validation (Fail Fast)**: Always run `go build ./...` and `go test -count=1 ./...` incrementally after implementing new components, rather than waiting for Phase 3. Always pass `-count=1` to avoid stale cached test results, and catch test panics (like forgetting `flag.Parse()` before `testing.Short()`) early.
 
 ---
 
 ## 1. Prerequisites
 
-### 1.1 Required Input Files
+### 1.1 Required Input Files & Scope
 **CRITICAL HALT RULE**: Before writing any code, check if the user provided ALL of the following: a data-type mapping matrix file, a feature support matrix file, and a testing environment setup path (e.g., `testing_execution.env`). If the user did *not* provide these files and test credentials, you **must STOP execution immediately** and politely ask the user to provide them before proceeding. If the user does not have the mapping files, advise them to formally execute the [source-baseline-matrix-research-skill](.agents/skills/source_research_helper/SKILL.md) to generate baseline mapping files, upon which the user can perform their own research to update and achieve the final mapping files. Do not proceed blind; physical End-to-End validation is strictly required. Do not create your own files as the user's provided files are your Absolute Ground Truth.
-**Analyze input files**: Read the Mapping Matrix (containing GoogleSQL and PostgreSQL Dialect mapping structures, including both Default and Alternative assignments) and the Feature Matrix (outlining what system features the target database supports).
 
-**Sample Structures and Header Validation**: You **MUST** strictly validate that the column headers in the user's provided matrices identically match the structural header layouts found in the official SMT MySQL samples. If the user's matrices are missing required columns (e.g., missing specific PostgreSQL edge case columns), you must halt and require the user to structurally fix their inputs using these templates:
-* **Data-Type Mapping Matrix Sample**: `https://github.com/GoogleCloudPlatform/spanner-migration-tool/blob/master/.agents/skills/source_research_helper/sampleOutput/mysql_datatype_mapping_matrix.csv`
-* **Feature Mapping Matrix Sample**: `https://github.com/GoogleCloudPlatform/spanner-migration-tool/blob/master/.agents/skills/source_research_helper/sampleOutput/mysql_feature_mapping_matrix.csv`
+**Analyze input files & confirm scope**:
+1. Read the Data-Type Mapping Matrix (including all **precision/scale-tiered rows** and factual semantic/range-loss notes across GoogleSQL and PostgreSQL dialects) and the Feature Mapping Matrix.
+2. Confirm from the Feature Matrix (or clarify with the user if unspecified):
+   - **Data-Migration Scope:** `Schema-Only` vs `Schema & Data`.
+   - **Sharding Support:** `Unsupported`, `Schema-Only`, or `Schema & Data`.
+
+**Sample Structures and Header Validation**: You **MUST** strictly validate that the column headers in the user's provided matrices identically match the structural header layouts found in the official SMT samples. If the user's matrices are missing required columns (e.g., missing specific PostgreSQL edge-case columns), halt and require the user to fix their inputs using these templates:
+* **Data-Type Mapping Matrix Sample**: `.agents/skills/source_research_helper/sampleOutput/mysql_datatype_mapping_matrix.csv`
+* **Feature Mapping Matrix Sample**: `.agents/skills/source_research_helper/sampleOutput/mysql_feature_mapping_matrix.csv`
 
 ### 1.2 Execution Configuration
-The agent must look for a `testing_execution.env` file in the workspace root with the following schema:
+Look for a `testing_execution.env` file in the workspace root with the following schema:
 ```env
 REMOTE_WORKSPACE_PATH=
 REMOTE_EXEC_TEMPLATE=
 REMOTE_SYNC_TEMPLATE=
 ```
-You MUST load these variables and route any physical server commands (compilation, backend boot-up, UI server) through the `REMOTE_EXEC_TEMPLATE` by replacing `<COMMAND>` with your desired command.
+Load these variables and route physical server commands (compilation, backend boot-up, UI server) through `REMOTE_EXEC_TEMPLATE` by replacing `<COMMAND>` with your desired command.
 
 ---
 
 ## Phase 1: Backend Extraction Engine
 
 > [!IMPORTANT]
-> **Use MySQL as your Architectural Reference**: Whenever you implement a new folder or file, study how MySQL implemented it to understand the required Go structs and SMT API contracts. You do not need absolute functional parity (especially for non-relational databases), but you must use the MySQL directory as your primary learning model for how to satisfy the internal SMT Go interfaces.
+> **Study Existing SMT Interfaces & Implementations**: Inspect `sources/common/infoschema.go` and existing engines under `sources/` (using `sources/mysql/` as the primary baseline and studying both `StandardInfoSchema` + `DisabledObjectsProvider` and `BatchedInfoSchema` implementations in `sources/`) to satisfy SMT's current Go structs, optional interfaces, and API contracts.
 
-### Step 1: Implement the Core GUI Schema Reader (`sources/<database>/infoschema.go`)
-Create a new directory (e.g., `sources/sqlite/`) and implement the `common.InfoSchema` interface. This interface populates the interactive UI flow.
-1. **Target Matrix Categories**: From the Feature Mapping Matrix, you **must only** extract features from the `Storage` (Tables, Columns), `Constraints` (Foreign Keys, Primary Keys, Check constraints), `Indexes` (Secondary Indexes), and `Identity` (Sequences) categories. **CRITICAL RULE**: If a sub-category or feature is explicitly marked as `Unsupported` in the Feature Mapping Matrix, you MUST explicitly exclude it from extraction so the engine does not improperly ingest restricted definitions!
-2. **Unsupported Spanner Features**: If a generally supported feature applies to a table but violates a Spanner rule (e.g., partial Indexes), you must still write the SQL to fetch them, map them to their parent table, and attach an `internal.SchemaIssue` warning so it correctly flags the user on the UI's warnings tab!
-3. **Data Extraction Edge Cases**: Implement `GetRowCount` and `GetRowsFromTable`. If the database has binary types that cannot be fetched natively (e.g., Spatial types, LOB locators), wrap those columns in appropriate conversion functions (e.g., `ST_AsText(col)`) inside your `SELECT` queries.
+### Step 1: Implement the Core Schema Reader (`sources/<database>/infoschema.go`)
+Create `sources/<database>/` and implement either `common.StandardInfoSchema` (per-table queries running in parallel workers, `DefaultWorkers = 20`; never mutate shared maps unsafely—use `conv.Unexpected` which is lock-safe, and implement `common.DisabledObjectsProvider` to return disabled objects) or `common.BatchedInfoSchema` (bulk queries returning `DisabledForeignKeys` / `DisabledCheckConstraints` / `DisabledIndexes` directly). Implement optional `PartitionInfoSchema`, `TableInheritanceProvider`, or `NonPublicTableProvider` if applicable.
+
+1. **Target Matrix Categories**: Extract features from `Storage` (Tables, Columns, Defaults, Generated/Computed Columns, Collations), `Constraints` (Primary Keys, Foreign Keys, Check Constraints, Unique Constraints), `Indexes` (Secondary & Unique Indexes), and `Identity` (Sequences, Identity Options). **CRITICAL RULE**: Exclude any feature explicitly marked `Unsupported` in the Feature Mapping Matrix (or skip and report via the appropriate disabled/unexpected hook).
+2. **System-Catalog Hygiene & Server-Version Compatibility**:
+   - Explicitly exclude all engine-internal, backing, staging, metadata, or temporary tables that are not user base tables, and document each SQL filter.
+   - Exclude hidden, system-generated, or unused columns while preserving intentional user columns.
+   - If system-catalog columns vary across supported server versions, probe catalog availability at runtime and fall back cleanly rather than assuming the newest version.
+   - Exclude a primary key's backing index **only** when its column count and ordinal column order match the primary key exactly; preserve wider indexes that happen to enforce the primary key.
+   - Exclude hypothetical indexes, and skip an **entire** index if any of its key columns is absent from the migrated table's column map (never emit a key with an empty `ColId`).
+   - Keep `GetTableName` safe against multi-schema collisions and table names containing special characters such as `.` (do not blindly concatenate `schema + "." + table` in a way that breaks FK lookup or leaks schema prefixes).
+3. **Constraints & Indexes Completeness**:
+   - **Composite ordering (mandatory):** Always join referencing and referenced composite FK columns on **ordinal position** and `ORDER BY` constraint/index name + ordinal position (omitting the position join creates cross-paired columns rejected by Spanner).
+   - Extract both single-column and composite `UNIQUE` constraints as `schema.Index{Unique: true}`, preserving `Desc` key direction and `StoredColumnIds` (included columns).
+   - Extract FK `OnDelete`, `OnUpdate`, and `IsDeferrable`.
+   - **Never** migrate disabled, untrusted, or unusable FKs, CHECK constraints, or indexes as active/enforced objects; skip them and record their names in `DisabledForeignKeys`, `DisabledCheckConstraints`, and `DisabledIndexes`.
+   - Inspect index types explicitly: skip unsupported non-B-tree/specialized index types and expression/function-based indexes cleanly via `conv.Unexpected` (carefully distinguishing plain `DESC` columns or indexed virtual columns from true expression indexes; never emit an index with empty `Keys`).
+   - Report lost predicates of filtered/partial indexes via `conv.Unexpected`, **except** in PostgreSQL dialect do not report a lost filter when a `UNIQUE` index is filtered solely by `IS NOT NULL` on all of its key columns (Spanner PostgreSQL enforces that natively).
+   - If the engine stores `NOT NULL` constraints in the same catalog as `CHECK` constraints, filter them out **only** by matching the exact single-column `IS NOT NULL` form combined with column non-nullability—never via a naive substring match. Preserve source `CHECK` constraint names so renames are reported.
+4. **Expressions, Sequences, Identity Options & Collations**:
+   - Populate `schema.Column.DefaultValue`, `GeneratedColumn`, `IdentitySeed`/`IdentityIncrement` (or `IdentityNextValue`), non-default non-binary `Collation`, and `conv.SrcSequences` (including sequence-backed column defaults).
+   - Normalize `DEFAULT`, `GENERATED`, and `CHECK` expressions per target Spanner dialect before `DDLVerifier`/`ExpressionVerificationAccessor`:
+     - **Critical GoogleSQL quoting rule:** GoogleSQL parses double-quoted `"col"` as a **string literal**, not an identifier (which can fool `DDLVerifier` as a constant truthy expression and then fail Spanner `CreateDatabase`). Translate/strip source identifier delimiters appropriately for GoogleSQL while preserving quoted identifiers in PostgreSQL, without corrupting text inside string literals.
+     - Normalize string-literal escaping (GoogleSQL backslash escaping vs PostgreSQL doubled single-quote escaping), avoid redundant outer parentheses, treat `DEFAULT NULL` as no default, translate current-time functions (with parens in GoogleSQL, without parens in PostgreSQL) and boolean defaults (`FALSE`/`TRUE` for PostgreSQL `BOOL`), handle date-to-timestamp default casts, and quote case-sensitive sequence names inside PostgreSQL `NEXTVAL` calls (e.g., `NEXTVAL('"MixedCase"')`).
+   - Do not wrap valid SQL arithmetic/function default expressions in quotes; let `DDLVerifier` drop unsupported expressions with the standard warning.
+5. **Data Extraction (`data.go` / `GetRowsFromTable` — when `Schema & Data` is in scope)**:
+   - Implement `GetRowCount`, `GetRowsFromTable`, and `ProcessData`.
+   - Skip `GeneratedColumn.IsPresent` columns when building Spanner write mutations (Spanner rejects writes into generated columns).
+   - Wrap spatial, binary, high-precision numeric/float, or large document/LOB types cleanly in `SELECT` queries so driver reads do not lose precision (e.g., via `float64`), truncate at small fixed buffer sizes, or corrupt raw fixed-width byte values. Guard against turning literal `'NULL'` text into SQL `NULL` or numeric `0` into `NaN`.
 
 ### Step 2: Implement the Assessment Engine Reader (`assessment/sources/<database>/infoschema.go`)
-SMT runs a completely independent static Risk Assessment report system. You must implement `assessment/sources/common.go` (`InfoSchema`).
-1. **Target Matrix Categories**: From the Feature Mapping Matrix, you **must only** focus on extracting the "Other" architectural objects missing from Step 1: `Views`, `Stored Procedures`, `Functions`, and `Triggers`.
-2. **Implementation Flow**: Write the dialect-specific SQL to fetch these exact objects, and populate SMT's `TriggerAssessmentInfo`, `FunctionAssessmentInfo`, `ViewAssessmentInfo`, etc. structs. This guarantees the Risk Assessment report accurately flags unsupported lines of code.
+Implement `assessment/sources/common.go` (`InfoSchema`) to extract `Views`, `Stored Procedures`, `Functions`, and `Triggers` into SMT's assessment structs. Verify `assessment/collectors/infoschema_collector.go` passes the right target schema/owner identifier (not a connection service/database alias when the two differ).
 
-### Step 3: Implement the Translator (`toddl.go`)
-Implement the `common.ToDdl` interface, primarily the `ToSpannerType` method, adhering strictly to your Mapping Matrix ground truth.
-1. **Dual-Dialect Generation**: Because Spanner supports two dialects, your implementation must explicitly branch (e.g., by evaluating the `dialect` flag). You must implement distinct translation logic for both the GoogleSQL mappings and PostgreSQL Dialect mappings documented in the user's mapping file.
-2. **Dynamic Regexp Precision Stripping**: Databases often serialize precision details directly into the type payload (e.g. `TIMESTAMP(6)`). The translator *must* preemptively use a regex to strip numerical strings before routing the base type to internal switch evaluators to prevent translation panics!
-3. **Type Mapping**: Implement the matrices parsed in Section 1.1. **CRITICAL RULE**: You must structurally map *every single* native type provided in the matrix precisely as it appears in the "Default Spanner Type" column across both internal dialects! Do not mock or truncate the logic. **Do NOT generate independent fallback defaults unless explicitly mandated by the Matrix.** Ensure you handle parsing for precisions, lengths, and arrays accurately.
-4. **Warnings**: If a conversion is not 1-to-1 (e.g., mapping a larger integer to an Int64, or varying timestamp precisions), attach the appropriate `internal.SchemaIssue` (e.g., `internal.Widened`, `internal.PossibleOverflow`, `internal.Datetime`).
-5. **Unsupported Types**: For proprietary types with no Spanner equivalent, **do NOT crash**. Fall back to `ddl.String` and attach the `internal.NoGoodType` warning.
-6. **Alternative Types (spType)**: The `spType` parameter to `toSpannerTypeInternal` represents a user-requested alternative Spanner type (e.g., from the UI). You **MUST** implement nested switch statements for every type to explicitly evaluate coercions (e.g., casting `INT64` to `STRING`) and return `internal.Widened` where applicable. **CRITICAL**: Do NOT simply ignore `spType` and return the default type, as this permanently breaks the UI's Type Override Dropdown!
-7. **Auto-Generation**: Implement `GetColumnAutoGen` to translate the database's auto-increment mechanisms (like sequences or identity columns).
+### Step 3: Implement the Translator (`sources/<database>/toddl.go`)
+Implement `common.ToDdl` (`ToSpannerType` and `GetColumnAutoGen`), adhering strictly to your Data-Type Mapping Matrix:
+1. **Dual-Dialect Generation**: Explicitly handle both GoogleSQL and PostgreSQL dialect rules (and call `common.ToPGDialectType` where applicable).
+2. **Preserve Modifiers (`srcType.Mods`) & Length Semantics**: Strip inline precision suffixes cleanly without losing modifiers, and **always pass `srcType.Mods`** into `toSpannerTypeInternal`. Use character lengths for string types, byte lengths for binary types, map unbounded/max sentinel values cleanly to `ddl.MaxLength` (never emit spurious overflow warnings or hard caps for unbounded strings), preserve fixed-byte lengths, and avoid double-appending modifiers to type names that already embed them.
+3. **Precision & Scale-Tiered Mapping (Especially Numeric Types)**: When the Data-Type Mapping Matrix defines distinct rows for different precision/scale ranges (e.g., scaled decimals fitting `INT64` vs fitting GoogleSQL `NUMERIC(29,9)` vs exceeding GoogleSQL `NUMERIC`, or parameterized floats exceeding 53-bit precision), implement a dedicated precision/scale classifier matching every tier in the matrix verbatim. Keep fixed-scale currency types and zero-scale integer catalog aliases cleanly separated rather than collapsing all variants into a single default.
+4. **Symmetric, Dialect-Aware `internal.SchemaIssue` Warnings**: Translate the matrix's factual loss/range notes into exact `internal.SchemaIssue` constants and apply overflow/loss warnings **symmetrically to both default and alternative `spType` targets**:
+   - Exceeds GoogleSQL `NUMERIC(29,9)` or unconstrained numeric → `internal.Numeric` (**GoogleSQL only**; PostgreSQL `NUMERIC` is arbitrary precision). Parameterized float exceeding 53-bit precision → `internal.Numeric` (both dialects).
+   - Max size can exceed Spanner's 10MB cell limit (large LOB/text/document types) or narrowing coercion (`spType == ddl.Int64` on wider numerics, unsigned 64-bit ints) → `internal.PossibleOverflow` (both dialects, including alternative `spType` branches).
+   - Narrower integers → `INT64`, intervals/durations, or widening coercions → `internal.Widened`.
+   - Timezone-naive date/time mapped to `TIMESTAMP`/`TIMESTAMPTZ` → `internal.Datetime`.
+   - Timezone-aware timestamp whose stored UTC offset/region is dropped → `internal.TimestampOffsetDropped`.
+   - Proprietary/unmigratable type falling back to `ddl.String` (`ddl.MaxLength`) → `internal.NoGoodType` (never crash).
+5. **Alternative Types (`spType`)**: Implement nested `switch spType` statements for every type so UI type overrides work accurately; never ignore `spType`.
+6. **Auto-Generation (`GetColumnAutoGen`)**: Match `autoGenCol.GenerationType` against **`constants.*`** (`constants.IDENTITY`, `constants.AUTO_INCREMENT`, `constants.SEQUENCE`)—never raw string literals. Return `&ddl.AutoGenCol{}, fmt.Errorf(...)` for unsupported auto-generation (never silent `nil, nil`), and register sequence-backed columns in `conv.SpSequences[id].ColumnsUsingSeq`.
+7. **Rely on Shared Conversion Pipeline**: Do **not** duplicate behavior already handled centrally in `sources/common/toddl.go` (3-pass cross-table FK type reconciliation, PostgreSQL `NUMERIC` PK/`UNIQUE` → `VARCHAR`, skipped PG `NUMERIC` secondary indexes, non-`INT64` identity PK replacement, reserved `PRIMARY_KEY` index renaming, `NameCollision` vs `IllegalName`, `PGBytesLengthNotSupported`, `CollationNotMigrated`, and `IdentityOptionsNotMigrated`).
 
 ### Step 4: Document Unsupported Features
-1. **Feature Limits**: Open `internal/mapping.go`. If your new database does not support certain advanced migration features (like foreign key `ON DELETE` or `ON UPDATE` actions), you must document it in this file by adding the database to the comments and logic handling unsupported sources.
+Open `internal/mapping.go`. If your source cannot extract FK `ON DELETE` or `ON UPDATE` actions, document it in the comments and unsupported-source handling; otherwise extract them in Step 1.
 
 ---
 
 ## Phase 2: End-to-End Integration (The "Glue Code")
 
 ### Step 5: Protobufs and Constants
-1. **Constants**: Open `common/constants/constants.go` and add a new constant representing your database driver.
-2. **Protobufs**: Open `proto/migration_data.proto` and assign a new enum ID for the database within `MigrationData_Source`. **CRITICAL RULE**: Do NOT manually edit the generated `proto/migration/migration_data.pb.go` file to match this enum. Modifying generated `.pb.go` structs without using `protoc` directly breaks Go's internal checks and will cause fatal runtime panics (`panic: non-contiguous repeated field`). If you cannot run `protoc`, route new database connections to use `MigrationData_SOURCE_UNSPECIFIED` for telemetry tracking instead.
+1. **Constants**: Add the driver constant in `common/constants/constants.go`.
+2. **Protobufs**: Add a new enum ID to `MigrationData_Source` in `proto/migration_data.proto`. **CRITICAL RULE**: Do NOT manually edit the generated `proto/migration/migration_data.pb.go` file; if you cannot run `protoc`, route telemetry to `MigrationData_SOURCE_UNSPECIFIED`.
 
-### Step 6: Connection Profiles (`profiles/` module)
-This defines how SMT connects to the database. You must handle the specific connection paradigm of your source.
-1. **Define the Profile Struct**: Open `profiles/source_profile.go`. Add a struct representing your connection parameters. 
-   - *Network Databases* (e.g., PostgreSQL): You will need Host, Port, User, Password, DBName.
-   - *File Databases* (e.g., SQLite): You will only need a FilePath.
-2. **Implement Connection Parser**: In the same file, implement the `NewSourceProfileConnection...` method. Throw clear `fmt.Errorf` errors if required fields are missing. **CRITICAL**: When parsing maps, always ensure string parameters are not blank (`value != ""`) in addition to checking dictionary key existence. Add your type to the `SourceProfileConnection` wrapper and the master switch statement.
-3. **Build the DSN**: Open `profiles/common.go`. Implement a method (e.g., `getSQLITEConnectionStr`) that builds the specific Go driver Data Source Name string. Add it to the main `GetConnectionStr` switch case.
-4. **Profile Tests**: Open `profiles/source_profile_test.go` and add unit tests validating your connection parser.
-5. **DSN Tests**: Open `profiles/common_test.go` and add unit tests validating your DSN builder.
+### Step 6: Connection Profiles & Safe DSNs (`profiles/` module)
+1. **Profile Struct & Parser (`profiles/source_profile.go`)**: Add the connection struct (including optional `Schema` if login user can differ from target schema owner) and `NewSourceProfileConnection...` parser. Check `value != ""` in addition to key existence. Only fall back to environment-variable credentials when the explicit password parameter is empty (`if pwd == ""`). **Security rule:** Redact raw values and credentials from all parse and connection error messages.
+2. **One Shared `net/url` DSN Builder (`profiles/common.go`)**: Export `profiles.Get<DB>ConnectionStr(...)` using Go's `net/url` (`&url.URL{User: url.UserPassword(user, pwd), Host: net.JoinHostPort(host, port), ...}`)—**never** raw `fmt.Sprintf` on credentials and **never** `url.QueryEscape` on userinfo (which corrupts spaces into `+`). Wire it into `GetConnectionStr` and reuse the **same** helper from `webv2/web.go`.
+3. **Profile & DSN Tests**: Add unit tests in `profiles/source_profile_test.go` and `profiles/common_test.go` covering special characters (`space`, `+`, `#`, `$`, `@`, `:`, `/`, `?`, `%`, `&`, `=`), env-var fallback precedence, and credential redaction.
 
-### Step 7: Core Web APIs and Telemetry
-1. **Telemetry**: Open `common/metrics/metrics.go` and add your database to `getMigrationDataSourceDetails` so metrics are categorized correctly.
-2. **Driver Registration**: Open `conversion/get_info.go`. Import the standard Go driver for your database. Add a new `case` to `GetInfoSchema` to implement `sql.Open` and return your `InfoSchemaImpl`.
-3. **Conversion Engine**: Open `conversion/conversion.go` and `conversion/conversion_helper.go`. Add your database to the `switch` cases in `SchemaConv`, `DataConv`, and connection string builders. **CRITICAL**: Explicitly add your logic to the `ConnectionConfig` router; if your database is a non-SQL HTTP source that lacks a Data Source Name string, ensure you return an explicit empty string bypass there to avoid falsely triggering a "driver not supported" fallback error. Update tests in `conversion/conversion_test.go`.
-4. **Web Routing**: Open `webv2/web.go`. Add a `case` for your driver inside `createDatabaseConnectionString` to route the UI request to the profile builder.
-5. **Web Routing Tests**: Open `webv2/web_test.go`. Add corresponding unit tests to verify your new route returns the correct connection constants.
-6. **Schema API**: Update `webv2/api/schema.go` and `webv2/utilities/get_type.go` to expose your type translator to the frontend. **CRITICAL**: You must manually populate `[database]TypeMap` and `[database]DefaultTypeMap` inside `initializeTypeMap()`. If you skip this, the UI dropdowns will silently render entirely blank!
-7. **Web Helpers**: Update `webv2/helpers/helpers.go` to include your database in `GetSourceDatabaseFromDriver`, and update `helpers_test.go`.
+### Step 7: Core Web APIs, Conversion & Telemetry
+1. **Telemetry (`common/metrics/metrics.go`)**: Add your database to `getMigrationDataSourceDetails`.
+2. **Driver Registration (`conversion/get_info.go`)**: Import the Go driver and add a `case` to `GetInfoSchema`.
+3. **Conversion Engine (`conversion/conversion.go`, `conversion/conversion_helper.go`)**: Wire `SchemaConv`, `DataConv`, `ConnectionConfig` (explicit empty-string bypass for non-SQL HTTP sources), and `getDbNameFromSQLConnectionStr` (decoding credentials/names via `url.Parse`). Update `conversion/conversion_test.go` and `conversion/conversion_helper_test.go`.
+4. **Web Routing (`webv2/web.go`, `webv2/web_test.go`)**: Route `createDatabaseConnectionString` through `profiles.Get<DB>ConnectionStr(...)` and add unit tests.
+5. **Schema API & Strict `TypeMap` Parity (`webv2/api/schema.go`, `webv2/utilities/get_type.go`)**: Populate `<database>TypeMap` and `<database>DefaultTypeMap` in `initializeTypeMap()`. **CRITICAL**: Every distinct `srcType.Name` emitted by `infoschema.go` (including synthetic normalized aliases) MUST exist in `<database>TypeMap` and `<database>DefaultTypeMap`, and every listed alternative must have a matching `spType` branch in `toddl.go`.
+6. **Web Helpers (`webv2/helpers/helpers.go`, `helpers_test.go`)**: Add your database to `GetSourceDatabaseFromDriver`.
 
 ### Step 8: Frontend UI (Angular)
-The UI needs explicit configuration to show your new source. Open the frontend components and search for lists like `dbEngineList` or `dbEngines` to append your database.
-1. **`ui/src/app/app.constants.ts`**: Add your database to the `SourceDbNames` enum and any feature support lists (like `identitySupportedDbs`).
-2. **`ui/src/app/utils/utils.ts`**: Update `extractSourceDbName` so the UI correctly parses the backend database name.
-3. **`ui/src/app/components/load-session/load-session.component.ts`**: Add to the dropdown lists.
-4. **`ui/src/app/components/direct-connection/direct-connection.component.ts`**: Add to the direct connection form array.
-5. **`ui/src/app/components/prepare-migration/prepare-migration.component.ts`**: Update the `ngOnInit` conditions that check `res.DatabaseType` to ensure your database is recognized and allowed to proceed.
-6. **`ui/src/app/components/home/home.component.html`**: Update the landing page text description to explicitly list your new database as a supported source.
-7. **`ui/src/app/components/object-detail/object-detail.component.ts`**: Update the conditional rendering logic (e.g., `if (this.srcDbName == ...)`) to ensure advanced object details are displayed correctly for your source.
-8. **`ui/src/app/components/add-new-column/add-new-column.component.ts`**: Add your database to `autoGenSupportedDbs` if it supports auto-increment columns.
-9. **Frontend Unit Tests**: Update corresponding `.spec.ts` files (e.g., `utils.spec.ts`, `load-session.component.spec.ts`, `direct-connection.component.spec.ts`) and Cypress E2E tests (`ui/cypress/e2e/spec.cy.ts`) to validate the new constants and dropdowns.
+1. **`ui/src/app/app.constants.ts`**: Add your database to `SourceDbNames` and to **every applicable capability list**: `defaultAndSequenceSupportedDbs`, `generatedColSupportedDbs`, `identitySupportedDbs`, and `autoGenSupportedDbs`.
+2. **`ui/src/app/utils/utils.ts`**: Update `extractSourceDbName`.
+3. **`ui/src/app/components/load-session/load-session.component.ts`** & **`direct-connection/direct-connection.component.ts`**: Add to dropdowns and direct-connection form arrays. **Security rule:** Never persist database passwords in `localStorage`.
+4. **`ui/src/app/components/prepare-migration/prepare-migration.component.ts`**: Update `ngOnInit` conditions for `res.DatabaseType` (matching `Schema-Only` vs `Schema & Data` scope).
+5. **`ui/src/app/components/home/home.component.html`**, **`object-detail/object-detail.component.ts`**, and **`add-new-column/add-new-column.component.ts`**: Update landing copy, conditional rendering, and auto-gen lists.
+6. **Frontend Unit & E2E Tests**: Update `.spec.ts` files (Angular Vitest runner `@angular/build:unit-test`) and Cypress E2E tests (`ui/cypress/e2e/spec.cy.ts`).
 
-### Step 9: Dynamic Future-Proof Search (Hybrid Approach)
-1. **Verify Architectural Changes**: Because SMT is actively developed, new Angular components or backend routers may have been added since this skill was written. Run a workspace-wide search (`grep_search` or similar) for usages of `constants.MYSQL` (in the Go backend) and `SourceDbNames.MySQL` (in the Angular frontend).
-2. **Implement Discovered Files**: Review the search results. If you find any file using the MySQL constant that is *not* covered in the checklist above, you must implement the same logic for your new database. This guarantees 100% feature parity even if the architecture evolves.
+### Step 9: Sharding Support (Conditional — Only if Supported by Feature Matrix)
+If sharded migration is **`Schema-Only`** or **`Schema & Data`** for this source, wire sharding end-to-end:
+1. **Profile & Shard Discovery**: Add the driver to `NewSourceProfileConfig` and `ToLegacyDriver` (`profiles/source_profile.go`), include any source-specific connection fields (e.g., optional `Schema`) in `DirectConnectionConfig`, and add the driver's dispatch `case` in `getInfoSchemaForShard` (`conversion/get_info.go`).
+2. **Sharded Data Mode vs Explicit Guard**:
+   - *If `Schema-Only` sharding:* explicitly reject sharded data migration with a clear error pointing users to Schema mode across `cmd/data.go`, `cmd/schema_and_data.go`, `conversion/data_from_database.go` (`dataFromDatabaseForBulkMigration`), `webv2/web.go` (`POST /Migrate` and `POST /SetShardsSourceDBDetailsForBulk`), and `ui/src/app/components/prepare-migration/prepare-migration.component.ts`.
+   - *If `Schema & Data` sharding:* allow the driver across those 5 locations and populate `migration_shard_id` from `additionalAttributes.ShardId` inside `ProcessData`.
+3. **Web Session, UI & Docs**: Allow `IsSharded` in `/connect` (`webv2/web.go`), preserve the connection database/service name (`SourceDBConnDetails.Database`) vs schema owner when building direct-connect and sharded source profiles (`getSourceProfileStringForShardedMigrations`), propagate `IsSharded` on session load/resume (`webv2/session/`), show the Sharded Migration selector in `direct-connection.component.{html,ts}` (resetting `isSharded` on engine switch/refresh), update `docs/ui/connect-source.md` & `docs/ui/schema-conv/sharded-migration.md`, and add Go + Angular sharding unit tests.
 
----
-
-## Phase 3: Exhaustive E2E Validation
-
-### Step 10: Write Permanent Backend Unit Tests (UTs)
-1. **Data-Driven Unit Tests (UT)**: Stop writing tautological unit tests that mistakenly mirror broken internal implementation files. You **MUST** implement strict testing dynamically verifying that every single mapped output natively equals the constraints explicitly defined in both the Feature Mapping Matrix and the Data-Type Mapping Matrix! Rigorously implement data-driven coverage in `sources/<database>/toddl_test.go` and mock scraping metadata via `sources/<database>/infoschema_test.go`. Ensure explicit tests exist for backend Web API endpoints (like asserting `/typemaps` JSON renders correctly).
-2. **Integration Tests & E2E**: You must **NOT** implement Integration Tests (ITs) or execute E2E Validation yourself. To avoid confirmation bias (tautological testing), integration tests must be written by a completely independent agent strictly examining the mapping files from the outside-in.
+### Step 10: Dynamic Future-Proof Search (Hybrid Approach)
+Run workspace-wide searches for existing driver constants (e.g., `constants.MYSQL` in Go, `SourceDbNames.MySQL` in Angular) and implement any newly introduced switches, registries, or UI hooks not explicitly listed above.
 
 ---
 
-## Phase 4: Finalization and Handoff
+## Phase 3: Unit Testing
 
-### Step 11: Compile and Handoff
-1. **Compile**: Run `go build ./...`. Ensure there are no undeclared variables or unused imports.
-2. **Report**: Create a final markdown artifact (`[database]_implementation_report.md`) detailing the implementation. Include:
-    - Clickable file links of all files created and modified.
-    - A Markdown table showing the Type Mapping Matrix (Source Type -> Spanner Type -> Warnings).
-3. **Independent Testing Handoff**: Explicitly and unequivocally instruct the user that the backend extraction implementation is complete, but it **requires independent integration testing**. Advise the user to execute the `add-source-e2e-integ-test-smt` skill via a new agent to structurally build the Integration Tests and perform the Live QA E2E validation.
+### Step 11: Write Permanent Backend Unit Tests (UTs)
+Stop writing tautological tests that mirror broken code. Verify all behavior dynamically against the matrices and run `go test -count=1 ./...`:
+1. **Credentials & Profiles (`profiles/*_test.go`, `conversion/conversion_helper_test.go`)**: Special-character credential round-trips through `Get<DB>ConnectionStr` → `url.Parse` → `getDbNameFromSQLConnectionStr`, env-var fallback precedence, and credential redaction in errors.
+2. **Dual-Dialect Precision/Scale & Warnings (`sources/<database>/toddl_test.go`)**: Every row and precision/scale tier in both GoogleSQL and PostgreSQL dialects, asserting exact `ddl.Type` (with `Len`) and exact `[]internal.SchemaIssue` slices across default, PK, and every alternative `spType` (including no spurious warnings on unbounded types and GoogleSQL-only gating for `internal.Numeric`).
+3. **Catalog, Constraints, Indexes, Expressions & Metadata (`sources/<database>/infoschema_test.go`)**: Composite FK/index ordinal ordering, `DESC`, `UNIQUE` constraints, PK-backing index dedup vs wider PK-enforcing index, internal/temp table & hidden/unused column exclusion (plus version-fallback queries), disabled/untrusted/unusable objects, specialized/expression/filtered indexes (including PG `IS NOT NULL` unique exception), dialect-aware `DEFAULT`/`GENERATED`/`CHECK` expression normalization, `IdentitySeed`/`IdentityIncrement`, and non-binary `Collation`.
+4. **AutoGen & Web `TypeMap` Parity (`sources/<database>/toddl_test.go`, `webv2/utilities/get_type_test.go`, `webv2/api/schema_test.go`)**: `GetColumnAutoGen` (valid identity, sequence `ColumnsUsingSeq`, unknown/error) and assertion that every `srcType.Name` emitted by `infoschema.go` resolves in `<db>TypeMap` / `GetType`.
+5. **Sharding UTs (when sharding is enabled)**: `profiles/source_profile_test.go`, `conversion/get_info_test.go`, `webv2/web_test.go`, and Angular specs (`direct-connection.component.spec.ts`, `prepare-migration.component.spec.ts`).
+6. **Integration Tests & E2E**: You must **NOT** implement Integration Tests (ITs) or execute live E2E validation yourself. Hand off ITs and E2E QA to an independent agent executing `add-source-e2e-integ-test-smt`.
+
+---
+
+## Phase 4: Finalization, Documentation, and Handoff
+
+### Step 12: Compile, Document, and Handoff
+1. **Compile & Vet**: Run `go build ./...`, `go vet ./...`, and `go test -count=1 ./...`.
+2. **Data-Types Documentation**: Create `docs/data-types/<database>.md` (following existing files in `docs/data-types/` as template) documenting dual-dialect type mappings (including precision/scale tiers), warnings, keys/constraints/indexes/defaults/identity/computed-column behavior, and known limitations, and list the source in `docs/data-types/schema.md`.
+3. **Report**: Create `[database]_implementation_report.md` with clickable file links, the implemented Type Mapping Matrix (Source Type & Precision/Scale Tier -> GoogleSQL / PostgreSQL Spanner Type -> Warnings), and declared Data-Migration and Sharding scopes.
+4. **Independent Testing Handoff**: Explicitly instruct the user to run a new agent with `add-source-e2e-integ-test-smt` to build Integration Tests and perform live QA E2E validation.
