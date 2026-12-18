@@ -414,3 +414,60 @@ func TestCollationIssueBatched(t *testing.T) {
 	_, _, warnings := AnalyzeCols(conv, tableId)
 	assert.Equal(t, int64(1), warnings)
 }
+
+func TestSequenceHotspotAndRowDeletionPolicyReport(t *testing.T) {
+	tableId := "t1"
+	conv := internal.MakeConv()
+	srcTable := schema.Table{
+		Name:   "EVENTS",
+		Id:     tableId,
+		ColIds: []string{"c0", "c1", "c2"},
+		ColDefs: map[string]schema.Column{
+			"c0": {Name: "ID", Id: "c0", Type: schema.Type{Name: "NUMBER", Mods: []int64{10}}, SequenceTrigger: "TRG_EVENTS_BI"},
+			"c1": {Name: "ALT_ID", Id: "c1", Type: schema.Type{Name: "NUMBER"}, UnmigratedSequence: "ALT_SEQ"},
+			"c2": {Name: "EVENT_TS", Id: "c2", Type: schema.Type{Name: "TIMESTAMP(6)"}, IsRangePartitionKey: true},
+		},
+	}
+	spTable := ddl.CreateTable{
+		Name:   "EVENTS",
+		Id:     tableId,
+		ColIds: []string{"c0", "c1", "c2"},
+		ColDefs: map[string]ddl.ColumnDef{
+			"c0": {Name: "ID", Id: "c0", T: ddl.Type{Name: ddl.Int64}},
+			"c1": {Name: "ALT_ID", Id: "c1", T: ddl.Type{Name: ddl.Numeric}},
+			"c2": {Name: "EVENT_TS", Id: "c2", T: ddl.Type{Name: ddl.Timestamp}},
+		},
+	}
+	issues := map[string][]internal.SchemaIssue{
+		"c0": {internal.SequenceHotspot},
+		"c1": {internal.SequenceHotspot},
+		"c2": {internal.RowDeletionPolicySuggestion},
+	}
+	conv.SrcSchema[tableId] = srcTable
+	conv.SpSchema[tableId] = spTable
+	conv.SchemaIssues[tableId] = internal.TableIssues{ColumnLevelIssues: issues}
+
+	byHeading := map[string][]string{}
+	for _, body := range buildTableReportBody(conv, tableId, issues, spTable, srcTable, nil, nil, nil) {
+		for _, issue := range body.IssueBody {
+			byHeading[body.Heading] = append(byHeading[body.Heading], issue.Description)
+		}
+	}
+
+	assert.Len(t, byHeading["Warnings"], 2)
+	assert.Contains(t, byHeading["Warnings"][0], "ALT_SEQ")
+	assert.Contains(t, byHeading["Warnings"][1], "TRG_EVENTS_BI")
+
+	assert.Equal(t, []string{
+		"Table 'EVENTS': Column 'EVENT_TS' is a RANGE partition key in the source database. " + IssueDB[internal.RowDeletionPolicySuggestion].Brief,
+	}, byHeading["Suggestion"])
+
+	// Suggestions must not count as warnings or degrade schema rating.
+	onlyTTL := map[string][]internal.SchemaIssue{"c2": {internal.RowDeletionPolicySuggestion}}
+	conv.SchemaIssues[tableId] = internal.TableIssues{ColumnLevelIssues: onlyTTL}
+	_, cols, warnings := AnalyzeCols(conv, tableId)
+	assert.Equal(t, int64(3), cols)
+	assert.Equal(t, int64(0), warnings)
+	rating, _ := RateSchema(cols, warnings, 0, false, false)
+	assert.Equal(t, "EXCELLENT", rating)
+}

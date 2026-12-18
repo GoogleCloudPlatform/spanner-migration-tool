@@ -19,8 +19,9 @@ import (
 	"fmt"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/schema"
 	"database/sql/driver"
-	"testing"
 	"regexp"
+	"strings"
+	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
@@ -303,6 +304,32 @@ func TestGenerateSrcSchema(t *testing.T) {
 				{"TEST_TABLE", "IDX_NAME", "NAME", "ASC", "NONUNIQUE", nil, "NORMAL", "VALID", nil},
 			},
 		},
+		{
+			query: regexp.QuoteMeta(`SELECT TABLE_NAME, TRIGGER_NAME, REFERENCING_NAMES, TRIGGER_BODY
+		FROM ALL_TRIGGERS
+		WHERE TABLE_OWNER = UPPER(:1)
+		AND STATUS = 'ENABLED'
+		AND TRIGGER_TYPE IN ('BEFORE EACH ROW', 'COMPOUND')
+		AND TRIGGERING_EVENT LIKE '%INSERT%'
+		ORDER BY TABLE_NAME, TRIGGER_NAME`),
+			args: []driver.Value{"testdb"},
+			cols: []string{"TABLE_NAME", "TRIGGER_NAME", "REFERENCING_NAMES", "TRIGGER_BODY"},
+			rows: [][]driver.Value{},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT PT.TABLE_NAME, PKC.COLUMN_NAME
+		FROM ALL_PART_TABLES PT
+		JOIN ALL_PART_KEY_COLUMNS PKC
+		  ON PKC.OWNER = PT.OWNER
+		 AND PKC.NAME = PT.TABLE_NAME
+		 AND PKC.OBJECT_TYPE = 'TABLE'
+		WHERE PT.OWNER = UPPER(:1)
+		  AND PT.PARTITIONING_TYPE = 'RANGE'
+		ORDER BY PT.TABLE_NAME, PKC.COLUMN_POSITION`),
+			args: []driver.Value{"testdb"},
+			cols: []string{"TABLE_NAME", "COLUMN_NAME"},
+			rows: [][]driver.Value{},
+		},
 	}
 
 	db := mkMockDB(t, ms)
@@ -428,6 +455,7 @@ func TestGetColumnsBatchDefaults(t *testing.T) {
 				{"DEFS", "STATUS", "VARCHAR2", "N", "'ACTIVE' ", 20, nil, nil, "NO", "NO", nil},
 				{"DEFS", "CREATED_AT", "TIMESTAMP(6)", "N", "SYSTIMESTAMP", nil, nil, 6, "NO", "NO", nil},
 				{"DEFS", "SEQ_COL", "NUMBER", "N", `"TESTDB"."ORD_SEQ"."NEXTVAL"`, nil, 10, 0, "NO", "NO", nil},
+				{"DEFS", "SEQ_BIG", "NUMBER", "N", `"TESTDB"."BIG_SEQ"."NEXTVAL"`, nil, nil, nil, "NO", "NO", nil},
 				{"DEFS", "NULL_DEF", "VARCHAR2", "Y", "NULL", 20, nil, nil, "NO", "NO", nil},
 				{"DEFS", "VIRT_COL", "NUMBER", "Y", `"PRICE"*"QTY"`, nil, nil, nil, "NO", "YES", nil},
 			},
@@ -466,8 +494,18 @@ func TestGetColumnsBatchDefaults(t *testing.T) {
 	assert.True(t, byName["CREATED_AT"].DefaultValue.IsPresent)
 	assert.Equal(t, "CURRENT_TIMESTAMP()", byName["CREATED_AT"].DefaultValue.Value.Statement)
 
+	// INT64-fitting sequence default migrates to a Spanner BIT_REVERSED_POSITIVE sequence.
 	assert.False(t, byName["SEQ_COL"].DefaultValue.IsPresent)
-	assert.True(t, byName["SEQ_COL"].Ignored.Default)
+	assert.False(t, byName["SEQ_COL"].Ignored.Default)
+	assert.Equal(t, ddl.AutoGenCol{Name: "ORD_SEQ", GenerationType: constants.SEQUENCE}, byName["SEQ_COL"].AutoGen)
+	assert.Equal(t, "", byName["SEQ_COL"].UnmigratedSequence)
+	assert.Len(t, conv.SrcSequences, 1)
+
+	// Unqualified NUMBER (maps to NUMERIC, not INT64) cannot attach a Spanner sequence.
+	assert.False(t, byName["SEQ_BIG"].DefaultValue.IsPresent)
+	assert.True(t, byName["SEQ_BIG"].Ignored.Default)
+	assert.Equal(t, ddl.AutoGenCol{}, byName["SEQ_BIG"].AutoGen)
+	assert.Equal(t, "BIG_SEQ", byName["SEQ_BIG"].UnmigratedSequence)
 
 	assert.False(t, byName["NULL_DEF"].DefaultValue.IsPresent)
 	assert.False(t, byName["NULL_DEF"].Ignored.Default)
@@ -1060,6 +1098,32 @@ func TestGenerateSrcSchemaISJSONPreservesColumnType(t *testing.T) {
 			cols: []string{"table_name", "index_name", "column_name", "descend", "uniqueness", "column_expression", "index_type", "status", "funcidx_status"},
 			rows: [][]driver.Value{},
 		},
+		{
+			query: regexp.QuoteMeta(`SELECT TABLE_NAME, TRIGGER_NAME, REFERENCING_NAMES, TRIGGER_BODY
+		FROM ALL_TRIGGERS
+		WHERE TABLE_OWNER = UPPER(:1)
+		AND STATUS = 'ENABLED'
+		AND TRIGGER_TYPE IN ('BEFORE EACH ROW', 'COMPOUND')
+		AND TRIGGERING_EVENT LIKE '%INSERT%'
+		ORDER BY TABLE_NAME, TRIGGER_NAME`),
+			args: []driver.Value{"APP_SCHEMA"},
+			cols: []string{"TABLE_NAME", "TRIGGER_NAME", "REFERENCING_NAMES", "TRIGGER_BODY"},
+			rows: [][]driver.Value{},
+		},
+		{
+			query: regexp.QuoteMeta(`SELECT PT.TABLE_NAME, PKC.COLUMN_NAME
+		FROM ALL_PART_TABLES PT
+		JOIN ALL_PART_KEY_COLUMNS PKC
+		  ON PKC.OWNER = PT.OWNER
+		 AND PKC.NAME = PT.TABLE_NAME
+		 AND PKC.OBJECT_TYPE = 'TABLE'
+		WHERE PT.OWNER = UPPER(:1)
+		  AND PT.PARTITIONING_TYPE = 'RANGE'
+		ORDER BY PT.TABLE_NAME, PKC.COLUMN_POSITION`),
+			args: []driver.Value{"APP_SCHEMA"},
+			cols: []string{"TABLE_NAME", "COLUMN_NAME"},
+			rows: [][]driver.Value{},
+		},
 	}
 
 	db := mkMockDB(t, ms)
@@ -1113,4 +1177,358 @@ func TestGenerateSrcSchemaISJSONPreservesColumnType(t *testing.T) {
 	conv.SpDialect = constants.DIALECT_POSTGRESQL
 	spTypePG, _ := toddl.ToSpannerType(conv, "", payloadCol.Type, false)
 	assert.Equal(t, ddl.String, spTypePG.Name)
+}
+
+func TestParseSequenceNextval(t *testing.T) {
+	tests := []struct {
+		name       string
+		raw        string
+		wantSchema string
+		wantSeq    string
+		wantOk     bool
+	}{
+		{"quoted schema and seq", `"APP_SCHEMA"."ORD_SEQ"."NEXTVAL"`, "APP_SCHEMA", "ORD_SEQ", true},
+		{"unquoted schema and seq", `app_schema.ord_seq.nextval`, "APP_SCHEMA", "ORD_SEQ", true},
+		{"unqualified unquoted", `ord_seq.nextval`, "", "ORD_SEQ", true},
+		{"wrapped in parens", `( "MySchema"."mySeq".nextval )`, "MySchema", "mySeq", true},
+		{"non-sequence default", `SYSDATE`, "", "", false},
+		{"string literal", `'ord_seq.nextval'`, "", "", false},
+		{"expression with nextval", `ord_seq.nextval + 1`, "", "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSchema, gotSeq, gotOk := parseSequenceNextval(tc.raw)
+			assert.Equal(t, tc.wantOk, gotOk)
+			assert.Equal(t, tc.wantSchema, gotSchema)
+			assert.Equal(t, tc.wantSeq, gotSeq)
+		})
+	}
+}
+
+func TestExtractSequenceTriggerColumns(t *testing.T) {
+	tests := []struct {
+		name     string
+		refNames string
+		body     string
+		wantCols []string
+	}{
+		{
+			name:     "PLSQL direct assignment",
+			refNames: "REFERENCING NEW AS NEW OLD AS OLD",
+			body:     "BEGIN IF :NEW.id IS NULL THEN :NEW.id := orders_seq.NEXTVAL; END IF; END;",
+			wantCols: []string{"ID"},
+		},
+		{
+			name:     "NVL with schema-qualified quoted sequence",
+			refNames: "REFERENCING NEW AS NEW OLD AS OLD",
+			body:     `BEGIN :NEW."ORDER_ID" := NVL(:NEW."ORDER_ID", "APP"."ORDERS_SEQ"."NEXTVAL"); END;`,
+			wantCols: []string{"ORDER_ID"},
+		},
+		{
+			name:     "SELECT INTO FROM DUAL",
+			refNames: "REFERENCING NEW AS NEW OLD AS OLD",
+			body:     "BEGIN IF :NEW.id IS NULL THEN SELECT app.ord_seq.nextval INTO :NEW.id FROM DUAL; END IF; END;",
+			wantCols: []string{"ID"},
+		},
+		{
+			name:     "custom NEW alias",
+			refNames: "REFERENCING OLD AS o NEW AS n",
+			body:     "BEGIN :n.item_id := item_seq.nextval; END;",
+			wantCols: []string{"ITEM_ID"},
+		},
+		{
+			name:     "compound trigger BEFORE EACH ROW",
+			refNames: "REFERENCING NEW AS NEW OLD AS OLD",
+			body:     "COMPOUND TRIGGER BEFORE EACH ROW IS BEGIN :NEW.id := comp_seq.NEXTVAL; END BEFORE EACH ROW; END;",
+			wantCols: []string{"ID"},
+		},
+		{
+			name:     "ignores comments and string literals",
+			refNames: "REFERENCING NEW AS NEW OLD AS OLD",
+			body: `BEGIN
+				-- :NEW.id := commented_seq.NEXTVAL;
+				/* SELECT block_seq.NEXTVAL INTO :NEW.id FROM DUAL; */
+				:NEW.note := 'fake_seq.nextval';
+				:NEW.updated_at := SYSDATE;
+			END;`,
+			wantCols: nil,
+		},
+		{
+			name:     "only captures assigned column, not other columns in trigger",
+			refNames: "REFERENCING NEW AS NEW OLD AS OLD",
+			body:     "BEGIN IF :NEW.id > 0 THEN :NEW.audit_seq_no := audit_seq.NEXTVAL; END IF; END;",
+			wantCols: []string{"AUDIT_SEQ_NO"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractSequenceTriggerColumns(tc.body, tc.refNames)
+			assert.Equal(t, tc.wantCols, got)
+		})
+	}
+}
+
+func TestGenerateSrcSchemaSequenceTriggersAndRangePartitions(t *testing.T) {
+	for _, dialect := range []string{constants.DIALECT_GOOGLESQL, constants.DIALECT_POSTGRESQL} {
+		t.Run(dialect, func(t *testing.T) {
+			ms := []mockSpec{
+				{
+					query: regexp.QuoteMeta(`SELECT TABLE_NAME FROM ALL_TABLES T
+		WHERE OWNER = UPPER(:1)
+		AND TEMPORARY = 'N'
+		AND SECONDARY = 'N'
+		AND NESTED = 'NO'
+		AND DROPPED = 'NO'
+		AND (IOT_TYPE IS NULL OR IOT_TYPE = 'IOT')
+		AND TABLE_NAME NOT LIKE 'MLOG$\_%' ESCAPE '\'
+		AND TABLE_NAME NOT LIKE 'RUPD$\_%' ESCAPE '\'
+		AND TABLE_NAME NOT LIKE 'AQ$\_%' ESCAPE '\'
+		AND TABLE_NAME NOT LIKE 'SYS_FBA\_%' ESCAPE '\'
+		AND NOT EXISTS (
+			SELECT 1 FROM ALL_MVIEWS MV
+			WHERE MV.OWNER = T.OWNER AND MV.CONTAINER_NAME = T.TABLE_NAME
+		)
+		AND NOT EXISTS (
+			SELECT 1 FROM ALL_EXTERNAL_TABLES ET
+			WHERE ET.OWNER = T.OWNER AND ET.TABLE_NAME = T.TABLE_NAME
+		)`),
+					args: []driver.Value{"APP_SCHEMA"},
+					cols: []string{"TABLE_NAME"},
+					rows: [][]driver.Value{
+						{"ORDERS"},
+						{"INVOICES"},
+						{"LEGACY_EVENTS"},
+						{"NUMERIC_PART"},
+					},
+				},
+				{
+					query: regexp.QuoteMeta(`SELECT COUNT(*) FROM all_tab_cols WHERE table_name = 'ALL_TAB_COLS' AND column_name = 'IDENTITY_COLUMN'`),
+					cols:  []string{"COUNT"},
+					rows:  [][]driver.Value{{1}},
+				},
+				{
+					query: regexp.QuoteMeta(`SELECT COUNT(*) FROM all_tab_cols WHERE table_name = 'ALL_TAB_COLS' AND column_name = 'COLLATION'`),
+					cols:  []string{"COUNT"},
+					rows:  [][]driver.Value{{1}},
+				},
+				{
+					query: regexp.QuoteMeta(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_DEFAULT, CASE WHEN DATA_TYPE IN ('RAW', 'UROWID') THEN DATA_LENGTH ELSE CHAR_LENGTH END AS COL_LENGTH, DATA_PRECISION, DATA_SCALE, IDENTITY_COLUMN, VIRTUAL_COLUMN, COLLATION 
+		FROM ALL_TAB_COLS 
+		WHERE OWNER = :1 AND TABLE_NAME IN (:2,:3,:4,:5) AND USER_GENERATED = 'YES' 
+		ORDER BY TABLE_NAME, COLUMN_ID`),
+					args: []driver.Value{"APP_SCHEMA", "ORDERS", "INVOICES", "LEGACY_EVENTS", "NUMERIC_PART"},
+					cols: []string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "NULLABLE", "DATA_DEFAULT", "COL_LENGTH", "DATA_PRECISION", "DATA_SCALE", "IDENTITY_COLUMN", "VIRTUAL_COLUMN", "COLLATION"},
+					rows: [][]driver.Value{
+						// ORDERS: INT64 DEFAULT sequence colliding with table name "ORDERS"
+						{"ORDERS", "ID", "NUMBER", "N", `"APP_SCHEMA"."ORDERS"."NEXTVAL"`, nil, 10, 0, "NO", "NO", nil},
+						{"ORDERS", "EVENT_DATE", "DATE", "N", nil, nil, nil, nil, "NO", "NO", nil},
+						// INVOICES: shares the same sequence "ORDERS" + has non-INT64 unqualified NUMBER sequence PK
+						{"INVOICES", "ID", "NUMBER", "N", `"APP_SCHEMA"."BIG_INV_SEQ"."NEXTVAL"`, nil, nil, nil, "NO", "NO", nil},
+						{"INVOICES", "ORDER_REF", "NUMBER", "Y", `"APP_SCHEMA"."ORDERS"."NEXTVAL"`, nil, 10, 0, "NO", "NO", nil},
+						// LEGACY_EVENTS: populated via BEFORE INSERT trigger on leading PK + date range partitioned
+						{"LEGACY_EVENTS", "EVENT_ID", "NUMBER", "N", nil, nil, 18, 0, "NO", "NO", nil},
+						{"LEGACY_EVENTS", "CREATED_AT", "TIMESTAMP(6)", "N", nil, nil, nil, 6, "NO", "NO", nil},
+						// NUMERIC_PART: RANGE-partitioned on NUMBER (should NOT suggest TTL) + trigger on non-leading PK col
+						{"NUMERIC_PART", "TENANT_ID", "NUMBER", "N", nil, nil, 10, 0, "NO", "NO", nil},
+						{"NUMERIC_PART", "SEQ_NUM", "NUMBER", "N", nil, nil, 10, 0, "NO", "NO", nil},
+					},
+				},
+				{
+					query: regexp.QuoteMeta(`SELECT 
+			k.table_name,
+			k.column_name,
+			t.constraint_type,
+			t.search_condition,
+			t.constraint_name,
+			c.nullable,
+			t.status
+		FROM all_constraints t
+		INNER JOIN all_cons_columns k
+		ON (k.constraint_name = t.constraint_name AND k.owner = t.owner AND k.table_name = t.table_name)
+		LEFT JOIN all_tab_cols c
+		ON (c.owner = k.owner AND c.table_name = k.table_name AND c.column_name = k.column_name)
+		WHERE t.owner = :1 AND k.table_name IN (:2,:3,:4,:5)
+		ORDER BY k.table_name, k.position, t.constraint_name`),
+					args: []driver.Value{"APP_SCHEMA", "ORDERS", "INVOICES", "LEGACY_EVENTS", "NUMERIC_PART"},
+					cols: []string{"table_name", "column_name", "constraint_type", "search_condition", "constraint_name", "nullable", "status"},
+					rows: [][]driver.Value{
+						{"ORDERS", "ID", "P", nil, "PK_ORDERS", "N", "ENABLED"},
+						{"INVOICES", "ID", "P", nil, "PK_INVOICES", "N", "ENABLED"},
+						{"LEGACY_EVENTS", "EVENT_ID", "P", nil, "PK_LEGACY_EVENTS", "N", "ENABLED"},
+						{"NUMERIC_PART", "TENANT_ID", "P", nil, "PK_NUMERIC_PART", "N", "ENABLED"},
+						{"NUMERIC_PART", "SEQ_NUM", "P", nil, "PK_NUMERIC_PART", "N", "ENABLED"},
+					},
+				},
+				{
+					query: regexp.QuoteMeta(`SELECT 
+			A.table_name,
+			B.table_name AS ref_table, 
+			A.column_name AS col_name,
+			B.column_name AS ref_col_name,
+			A.constraint_name AS name,
+			C.delete_rule,
+			C.deferrable,
+			C.status
+		FROM all_cons_columns A 
+		JOIN all_constraints C ON A.owner = C.owner AND A.constraint_name = C.constraint_name
+		JOIN all_cons_columns B ON B.owner = C.owner AND B.constraint_name = C.r_constraint_name AND B.position = A.position
+		WHERE A.owner = :1 AND A.table_name IN (:2,:3,:4,:5)
+		ORDER BY A.table_name, A.constraint_name, A.position`),
+					args: []driver.Value{"APP_SCHEMA", "ORDERS", "INVOICES", "LEGACY_EVENTS", "NUMERIC_PART"},
+					cols: []string{"table_name", "ref_table", "col_name", "ref_col_name", "name", "delete_rule", "deferrable", "status"},
+					rows: [][]driver.Value{},
+				},
+				{
+					query: regexp.QuoteMeta(`SELECT 
+			IC.table_name,
+			IC.index_name,
+			IC.column_name,
+			IC.descend,
+			I.uniqueness,
+			IE.column_expression,
+			I.index_type,
+			CASE
+				WHEN I.status = 'N/A'
+					AND NOT EXISTS (SELECT 1 FROM all_ind_partitions IP WHERE IP.index_owner = I.owner AND IP.index_name = I.index_name AND IP.status = 'USABLE')
+					AND NOT EXISTS (SELECT 1 FROM all_ind_subpartitions ISP WHERE ISP.index_owner = I.owner AND ISP.index_name = I.index_name AND ISP.status = 'USABLE')
+				THEN 'UNUSABLE'
+				ELSE I.status
+			END AS status,
+			I.funcidx_status
+		FROM all_ind_columns IC 
+		LEFT JOIN all_ind_expressions IE ON IC.index_name = IE.index_name AND IC.column_position = IE.column_position AND IC.index_owner = IE.index_owner
+		LEFT JOIN all_indexes I ON IC.index_name = I.index_name AND I.owner = IC.index_owner
+		WHERE IC.index_owner = :1 AND IC.table_owner = IC.index_owner AND IC.table_name IN (:2,:3,:4,:5)
+		AND NOT EXISTS (
+			SELECT 1 FROM all_nested_tables NT
+			WHERE NT.owner = IC.table_owner AND NT.parent_table_name = IC.table_name
+			AND NT.parent_table_column = IC.column_name)
+		AND NOT EXISTS (
+			SELECT 1 FROM all_constraints C
+			WHERE C.constraint_type = 'P' AND C.owner = IC.table_owner AND C.table_name = IC.table_name
+			AND NVL(C.index_owner, C.owner) = IC.index_owner AND C.index_name = IC.index_name
+			AND (SELECT COUNT(*) FROM all_ind_columns X WHERE X.index_owner = IC.index_owner AND X.index_name = IC.index_name)
+				= (SELECT COUNT(*) FROM all_cons_columns CC WHERE CC.owner = C.owner AND CC.constraint_name = C.constraint_name)
+			AND NOT EXISTS (
+				SELECT 1 FROM all_ind_columns X
+				WHERE X.index_owner = IC.index_owner AND X.index_name = IC.index_name
+				AND NOT EXISTS (
+					SELECT 1 FROM all_cons_columns CC
+					WHERE CC.owner = C.owner AND CC.constraint_name = C.constraint_name
+					AND CC.position = X.column_position AND CC.column_name = X.column_name)))
+		ORDER BY IC.table_name, IC.index_name, IC.column_position`),
+					args: []driver.Value{"APP_SCHEMA", "ORDERS", "INVOICES", "LEGACY_EVENTS", "NUMERIC_PART"},
+					cols: []string{"table_name", "index_name", "column_name", "descend", "uniqueness", "column_expression", "index_type", "status", "funcidx_status"},
+					rows: [][]driver.Value{},
+				},
+				{
+					query: regexp.QuoteMeta(`SELECT TABLE_NAME, TRIGGER_NAME, REFERENCING_NAMES, TRIGGER_BODY
+		FROM ALL_TRIGGERS
+		WHERE TABLE_OWNER = UPPER(:1)
+		AND STATUS = 'ENABLED'
+		AND TRIGGER_TYPE IN ('BEFORE EACH ROW', 'COMPOUND')
+		AND TRIGGERING_EVENT LIKE '%INSERT%'
+		ORDER BY TABLE_NAME, TRIGGER_NAME`),
+					args: []driver.Value{"APP_SCHEMA"},
+					cols: []string{"TABLE_NAME", "TRIGGER_NAME", "REFERENCING_NAMES", "TRIGGER_BODY"},
+					rows: [][]driver.Value{
+						{"LEGACY_EVENTS", "TRG_LEGACY_EVENTS_BI", "REFERENCING NEW AS NEW OLD AS OLD", "BEGIN SELECT legacy_seq.NEXTVAL INTO :NEW.event_id FROM DUAL; END;"},
+						{"NUMERIC_PART", "TRG_NUMERIC_PART_BI", "REFERENCING NEW AS NEW OLD AS OLD", "BEGIN :NEW.seq_num := num_part_seq.NEXTVAL; END;"},
+					},
+				},
+				{
+					query: regexp.QuoteMeta(`SELECT PT.TABLE_NAME, PKC.COLUMN_NAME
+		FROM ALL_PART_TABLES PT
+		JOIN ALL_PART_KEY_COLUMNS PKC
+		  ON PKC.OWNER = PT.OWNER
+		 AND PKC.NAME = PT.TABLE_NAME
+		 AND PKC.OBJECT_TYPE = 'TABLE'
+		WHERE PT.OWNER = UPPER(:1)
+		  AND PT.PARTITIONING_TYPE = 'RANGE'
+		ORDER BY PT.TABLE_NAME, PKC.COLUMN_POSITION`),
+					args: []driver.Value{"APP_SCHEMA"},
+					cols: []string{"TABLE_NAME", "COLUMN_NAME"},
+					rows: [][]driver.Value{
+						{"ORDERS", "EVENT_DATE"},
+						{"LEGACY_EVENTS", "CREATED_AT"},
+						{"NUMERIC_PART", "TENANT_ID"},
+					},
+				},
+			}
+
+			db := mkMockDB(t, ms)
+			defer db.Close()
+
+			conv := internal.MakeConv()
+			conv.SetSchemaMode()
+			conv.SpDialect = dialect
+			isi := InfoSchemaImpl{DbName: "APP_SCHEMA", Db: db}
+			ps := &common.ProcessSchemaImpl{}
+			err := ps.ProcessSchema(conv, isi, 1, internal.AdditionalSchemaAttributes{}, &common.SchemaToSpannerImpl{}, &common.UtilsOrderImpl{}, &common.InfoSchemaImpl{})
+			assert.NoError(t, err)
+
+			tableIdByName := map[string]string{}
+			for id, tbl := range conv.SpSchema {
+				tableIdByName[tbl.Name] = id
+			}
+
+			// 1. Sequence colliding with table "ORDERS" is renamed to "ORDERS_seq",
+			// table keeps "ORDERS", and both ORDERS.ID and INVOICES.ORDER_REF share it.
+			assert.Contains(t, tableIdByName, "ORDERS")
+			assert.Len(t, conv.SpSequences, 1)
+			var spSeq ddl.Sequence
+			for _, s := range conv.SpSequences {
+				spSeq = s
+			}
+			assert.Equal(t, "ORDERS_seq", spSeq.Name)
+
+			ordersId := tableIdByName["ORDERS"]
+			ordersIdCol := conv.SrcSchema[ordersId].ColNameIdMap["ID"]
+			ordersDateCol := conv.SrcSchema[ordersId].ColNameIdMap["EVENT_DATE"]
+			assert.Equal(t, ddl.AutoGenCol{Name: "ORDERS_seq", GenerationType: constants.SEQUENCE}, conv.SpSchema[ordersId].ColDefs[ordersIdCol].AutoGen)
+			assert.Contains(t, conv.SchemaIssues[ordersId].ColumnLevelIssues[ordersIdCol], internal.SequenceCreated)
+			assert.NotContains(t, conv.SchemaIssues[ordersId].ColumnLevelIssues[ordersIdCol], internal.SequenceHotspot)
+			// ORDERS.EVENT_DATE (DATE -> TIMESTAMP) is RANGE-partitioned -> RowDeletionPolicySuggestion.
+			assert.Contains(t, conv.SchemaIssues[ordersId].ColumnLevelIssues[ordersDateCol], internal.RowDeletionPolicySuggestion)
+
+			// 2. INVOICES.ID (unqualified NUMBER DEFAULT BIG_INV_SEQ.NEXTVAL): non-INT64 -> not migrated,
+			// emits SequenceHotspot (and does NOT create a synth_id). INVOICES.ORDER_REF shares ORDERS_seq.
+			invoicesId := tableIdByName["INVOICES"]
+			invoicesPkCol := conv.SrcSchema[invoicesId].ColNameIdMap["ID"]
+			invoicesRefCol := conv.SrcSchema[invoicesId].ColNameIdMap["ORDER_REF"]
+			assert.Equal(t, ddl.AutoGenCol{}, conv.SpSchema[invoicesId].ColDefs[invoicesPkCol].AutoGen)
+			assert.Contains(t, conv.SchemaIssues[invoicesId].ColumnLevelIssues[invoicesPkCol], internal.SequenceHotspot)
+			assert.Empty(t, conv.SyntheticPKeys[invoicesId].ColId)
+			assert.Equal(t, ddl.AutoGenCol{Name: "ORDERS_seq", GenerationType: constants.SEQUENCE}, conv.SpSchema[invoicesId].ColDefs[invoicesRefCol].AutoGen)
+
+			// 3. LEGACY_EVENTS: BEFORE INSERT trigger on leading PK -> SequenceHotspot;
+			// CREATED_AT (TIMESTAMP) is RANGE-partitioned -> RowDeletionPolicySuggestion.
+			legacyId := tableIdByName["LEGACY_EVENTS"]
+			legacyPkCol := conv.SrcSchema[legacyId].ColNameIdMap["EVENT_ID"]
+			legacyTsCol := conv.SrcSchema[legacyId].ColNameIdMap["CREATED_AT"]
+			assert.Equal(t, "TRG_LEGACY_EVENTS_BI", conv.SrcSchema[legacyId].ColDefs[legacyPkCol].SequenceTrigger)
+			assert.Contains(t, conv.SchemaIssues[legacyId].ColumnLevelIssues[legacyPkCol], internal.SequenceHotspot)
+			assert.Contains(t, conv.SchemaIssues[legacyId].ColumnLevelIssues[legacyTsCol], internal.RowDeletionPolicySuggestion)
+
+			// 4. NUMERIC_PART: trigger on 2nd PK col (SEQ_NUM) -> NO SequenceHotspot;
+			// RANGE partition on NUMBER (TENANT_ID -> INT64) -> NO RowDeletionPolicySuggestion.
+			numPartId := tableIdByName["NUMERIC_PART"]
+			tenantCol := conv.SrcSchema[numPartId].ColNameIdMap["TENANT_ID"]
+			seqNumCol := conv.SrcSchema[numPartId].ColNameIdMap["SEQ_NUM"]
+			assert.NotContains(t, conv.SchemaIssues[numPartId].ColumnLevelIssues[seqNumCol], internal.SequenceHotspot)
+			assert.NotContains(t, conv.SchemaIssues[numPartId].ColumnLevelIssues[tenantCol], internal.SequenceHotspot)
+			assert.NotContains(t, conv.SchemaIssues[numPartId].ColumnLevelIssues[tenantCol], internal.RowDeletionPolicySuggestion)
+
+			// 5. Verify generated DDL includes CREATE SEQUENCE and sequence default for both dialects.
+			stmts := ddl.GetDDL(ddl.Config{SpDialect: dialect, Tables: true}, conv.SpSchema, conv.SpSequences, conv.DatabaseOptions)
+			fullDDL := strings.Join(stmts, "\n")
+			if dialect == constants.DIALECT_GOOGLESQL {
+				assert.Contains(t, fullDDL, "CREATE SEQUENCE ORDERS_seq OPTIONS (sequence_kind='bit_reversed_positive')")
+				assert.Contains(t, fullDDL, "DEFAULT (GET_NEXT_SEQUENCE_VALUE(SEQUENCE ORDERS_seq))")
+			} else {
+				assert.Contains(t, fullDDL, "CREATE SEQUENCE ORDERS_seq BIT_REVERSED_POSITIVE")
+				assert.Contains(t, fullDDL, "DEFAULT NEXTVAL('ORDERS_seq')")
+			}
+		})
+	}
 }

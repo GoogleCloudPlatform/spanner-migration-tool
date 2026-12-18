@@ -17,6 +17,7 @@ package oracle
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
@@ -39,8 +40,9 @@ func (td ToDdlImpl) ToSpannerType(conv *internal.Conv, spType string, srcType sc
 }
 
 // GetColumnAutoGen maps Oracle IDENTITY columns (reported as AUTO_INCREMENT by the
-// schema reader) to Spanner bit-reversed IDENTITY columns, consistent with the MySQL,
-// PostgreSQL and SQL Server sources.
+// schema reader) to Spanner bit-reversed IDENTITY columns, and sequence-backed
+// defaults (DEFAULT seq.NEXTVAL on INT64-fitting columns) to Spanner
+// BIT_REVERSED_POSITIVE sequences, consistent with the SQL Server source.
 func (td ToDdlImpl) GetColumnAutoGen(conv *internal.Conv, autoGenCol ddl.AutoGenCol, colId string, tableId string) (*ddl.AutoGenCol, error) {
 	switch autoGenCol.GenerationType {
 	case constants.AUTO_INCREMENT:
@@ -49,6 +51,24 @@ func (td ToDdlImpl) GetColumnAutoGen(conv *internal.Conv, autoGenCol ddl.AutoGen
 			GenerationType:  constants.IDENTITY,
 			IdentityOptions: conv.DefaultIdentityOptions,
 		}, nil
+	case constants.SEQUENCE:
+		for id, seq := range conv.SpSequences {
+			if seq.Name != autoGenCol.Name {
+				continue
+			}
+			if seq.ColumnsUsingSeq == nil {
+				seq.ColumnsUsingSeq = map[string][]string{}
+			}
+			if !slices.Contains(seq.ColumnsUsingSeq[tableId], colId) {
+				seq.ColumnsUsingSeq[tableId] = append(seq.ColumnsUsingSeq[tableId], colId)
+			}
+			conv.SpSequences[id] = seq
+			return &ddl.AutoGenCol{
+				Name:           autoGenCol.Name,
+				GenerationType: constants.SEQUENCE,
+			}, nil
+		}
+		return &ddl.AutoGenCol{}, fmt.Errorf("sequence %s not found", autoGenCol.Name)
 	default:
 		return &ddl.AutoGenCol{}, fmt.Errorf("auto generation not supported")
 	}
