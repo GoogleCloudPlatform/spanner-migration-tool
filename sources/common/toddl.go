@@ -35,6 +35,7 @@ import (
 	"golang.org/x/exp/maps"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -137,6 +138,9 @@ func (ss *SchemaToSpannerImpl) SchemaToSpannerDDL(conv *internal.Conv, toddl ToD
 	if attributes.IsSharded {
 		conv.AddShardIdColumn()
 	}
+	TruncatePrimaryKeys(conv, tableIds)
+	SkipIndexesOverKeyLimit(conv, tableIds)
+	SkipForeignKeysOverKeyLimit(conv, tableIds)
 
 	if ss.DdlV != nil && conv.SpProjectId != "" && conv.SpInstanceId != "" {
 		// Process and verify Spanner DDL expressions
@@ -549,6 +553,9 @@ func convertTableColumnsAndPKs(conv *internal.Conv, toddl ToDdl, srcTable schema
 	}
 	delete(conv.SkippedNumericIndexes, srcTable.Id)
 	delete(conv.SkippedForeignKeys, srcTable.Id)
+	delete(conv.TruncatedPrimaryKeys, srcTable.Id)
+	delete(conv.SkippedWideIndexes, srcTable.Id)
+	delete(conv.SkippedWideForeignKeys, srcTable.Id)
 
 	var rawCheckConstraints []ddl.CheckConstraint
 	for _, cc := range srcTable.CheckConstraints {
@@ -915,6 +922,191 @@ func cvtPrimaryKeys(srcKeys []schema.Key) []ddl.IndexKey {
 		spKeys = append(spKeys, ddl.IndexKey{ColId: k.ColId, Desc: k.Desc, Order: k.Order})
 	}
 	return spKeys
+}
+
+// TruncatePrimaryKeys applies TruncatePrimaryKey to each of the tables.
+func TruncatePrimaryKeys(conv *internal.Conv, tableIds []string) {
+	for _, tableId := range tableIds {
+		TruncatePrimaryKey(conv, tableId)
+	}
+}
+
+// TruncatePrimaryKey cuts a primary key with more than ddl.MaxKeyColumns
+// columns down to its first ddl.MaxKeyColumns columns by key order, so that
+// Spanner accepts the table. The shard id column is always kept, since it
+// keeps the rows of different shards apart. The removed columns stay on the
+// table as non-key columns, and the table gets a PrimaryKeyTruncated warning.
+func TruncatePrimaryKey(conv *internal.Conv, tableId string) {
+	spTable, ok := conv.SpSchema[tableId]
+	if !ok || len(spTable.PrimaryKeys) <= ddl.MaxKeyColumns {
+		return
+	}
+	keys := append([]ddl.IndexKey(nil), spTable.PrimaryKeys...)
+	sort.SliceStable(keys, func(i, j int) bool { return keys[i].Order < keys[j].Order })
+	isShardId := func(k ddl.IndexKey) bool {
+		return spTable.ShardIdColumn != "" && k.ColId == spTable.ShardIdColumn
+	}
+	free := ddl.MaxKeyColumns
+	if slices.ContainsFunc(keys, isShardId) {
+		free--
+	}
+	var kept []ddl.IndexKey
+	var dropped []string
+	for _, k := range keys {
+		if !isShardId(k) {
+			if free == 0 {
+				dropped = append(dropped, k.ColId)
+				continue
+			}
+			free--
+		}
+		k.Order = len(kept) + 1
+		kept = append(kept, k)
+	}
+	spTable.PrimaryKeys = kept
+	conv.SpSchema[tableId] = spTable
+
+	// A key taken from a unique index now covers only the kept columns.
+	if uniqueCols, ok := conv.UniquePKey[tableId]; ok {
+		var keptUniqueCols []string
+		for _, colId := range uniqueCols {
+			if !slices.Contains(dropped, colId) {
+				keptUniqueCols = append(keptUniqueCols, colId)
+			}
+		}
+		conv.UniquePKey[tableId] = keptUniqueCols
+	}
+	tableIssues := conv.SchemaIssues[tableId]
+	for _, colId := range dropped {
+		issues := removeSchemaIssue(tableIssues.ColumnLevelIssues[colId], internal.UniqueIndexPrimaryKey)
+		issues = removeSchemaIssue(issues, internal.UniqueIndexPrimaryKeyNullable)
+		if len(issues) == 0 {
+			delete(tableIssues.ColumnLevelIssues, colId)
+		} else {
+			tableIssues.ColumnLevelIssues[colId] = issues
+		}
+	}
+	if !IsSchemaIssuePresent(tableIssues.TableLevelIssues, internal.PrimaryKeyTruncated) {
+		tableIssues.TableLevelIssues = append(tableIssues.TableLevelIssues, internal.PrimaryKeyTruncated)
+	}
+	if conv.SchemaIssues == nil {
+		conv.SchemaIssues = make(map[string]internal.TableIssues)
+	}
+	conv.SchemaIssues[tableId] = tableIssues
+
+	if conv.TruncatedPrimaryKeys == nil {
+		conv.TruncatedPrimaryKeys = make(map[string][]string)
+	}
+	for _, colId := range dropped {
+		if !slices.Contains(conv.TruncatedPrimaryKeys[tableId], colId) {
+			conv.TruncatedPrimaryKeys[tableId] = append(conv.TruncatedPrimaryKeys[tableId], colId)
+		}
+	}
+	// The removed columns now count towards the non-key column size.
+	ComputeNonKeyColumnSize(conv, tableId)
+	logger.Log.Warn(fmt.Sprintf("Table %s: the primary key has %d columns, but Spanner allows at most %d, so only its first %d columns are used as the primary key", spTable.Name, len(keys), ddl.MaxKeyColumns, ddl.MaxKeyColumns))
+}
+
+// IndexKeyColumnCount returns the number of key columns Spanner counts for
+// index on table: the index key columns plus the table's primary key columns
+// that are not already in the index key.
+func IndexKeyColumnCount(table ddl.CreateTable, index ddl.CreateIndex) int {
+	var colIds []string
+	for _, key := range index.Keys {
+		colIds = append(colIds, key.ColId)
+	}
+	return keyColumnCount(colIds, table.PrimaryKeys)
+}
+
+// keyColumnCount returns the number of distinct columns in colIds and pk.
+func keyColumnCount(colIds []string, pk []ddl.IndexKey) int {
+	keyCols := make(map[string]bool)
+	for _, colId := range colIds {
+		keyCols[colId] = true
+	}
+	for _, key := range pk {
+		keyCols[key.ColId] = true
+	}
+	return len(keyCols)
+}
+
+// ForeignKeyKeyColumnCount returns the largest number of key columns of the
+// indexes Spanner creates to back fk on table: one on the foreign key columns
+// of table and one on the referenced columns, each counting the primary key
+// columns of its table. If the columns are already a primary key, the count
+// is that primary key's.
+func ForeignKeyKeyColumnCount(conv *internal.Conv, table ddl.CreateTable, fk ddl.Foreignkey) int {
+	numKeys := keyColumnCount(fk.ColIds, table.PrimaryKeys)
+	if parent, ok := conv.SpSchema[fk.ReferTableId]; ok {
+		numKeys = max(numKeys, keyColumnCount(fk.ReferColumnIds, parent.PrimaryKeys))
+	}
+	return numKeys
+}
+
+// SkipForeignKeysOverKeyLimit removes the foreign keys whose backing indexes
+// would have more than ddl.MaxKeyColumns key columns (see
+// ForeignKeyKeyColumnCount) from the tables, and records each of them with a
+// ForeignKeyKeyLimitExceeded warning. It must run once the primary keys are
+// final.
+func SkipForeignKeysOverKeyLimit(conv *internal.Conv, tableIds []string) {
+	for _, tableId := range tableIds {
+		spTable, ok := conv.SpSchema[tableId]
+		if !ok {
+			continue
+		}
+		var kept []ddl.Foreignkey
+		for _, fk := range spTable.ForeignKeys {
+			numKeys := ForeignKeyKeyColumnCount(conv, spTable, fk)
+			if numKeys <= ddl.MaxKeyColumns {
+				kept = append(kept, fk)
+				continue
+			}
+			if conv.SkippedWideForeignKeys == nil {
+				conv.SkippedWideForeignKeys = make(map[string][]internal.SkippedWideKey)
+			}
+			skipped := internal.SkippedWideKey{Name: fk.Name, KeyColumns: numKeys}
+			if !slices.Contains(conv.SkippedWideForeignKeys[tableId], skipped) {
+				conv.SkippedWideForeignKeys[tableId] = append(conv.SkippedWideForeignKeys[tableId], skipped)
+			}
+			appendTableLevelIssueIfAbsent(conv, tableId, internal.ForeignKeyKeyLimitExceeded)
+			logger.Log.Warn(fmt.Sprintf("Table %s: skipping foreign key %s, the index Spanner creates for it would have %d key columns counting the primary key columns, but Spanner allows at most %d", spTable.Name, fk.Name, numKeys, ddl.MaxKeyColumns))
+		}
+		if len(kept) != len(spTable.ForeignKeys) {
+			spTable.ForeignKeys = kept
+			conv.SpSchema[tableId] = spTable
+		}
+	}
+}
+
+// SkipIndexesOverKeyLimit removes the indexes whose key has more than
+// ddl.MaxKeyColumns columns (see IndexKeyColumnCount) from the tables, and
+// records each of them with an IndexKeyLimitExceeded warning. It must run
+// once the primary keys are final.
+func SkipIndexesOverKeyLimit(conv *internal.Conv, tableIds []string) {
+	for _, tableId := range tableIds {
+		spTable, ok := conv.SpSchema[tableId]
+		if !ok {
+			continue
+		}
+		var kept []ddl.CreateIndex
+		for _, index := range spTable.Indexes {
+			numKeys := IndexKeyColumnCount(spTable, index)
+			if numKeys <= ddl.MaxKeyColumns {
+				kept = append(kept, index)
+				continue
+			}
+			if conv.SkippedWideIndexes == nil {
+				conv.SkippedWideIndexes = make(map[string][]internal.SkippedWideKey)
+			}
+			conv.SkippedWideIndexes[tableId] = append(conv.SkippedWideIndexes[tableId], internal.SkippedWideKey{Name: index.Name, KeyColumns: numKeys})
+			appendTableLevelIssueIfAbsent(conv, tableId, internal.IndexKeyLimitExceeded)
+			logger.Log.Warn(fmt.Sprintf("Table %s: skipping index %s, its key has %d columns counting the primary key columns, but Spanner allows at most %d", spTable.Name, index.Name, numKeys, ddl.MaxKeyColumns))
+		}
+		if len(kept) != len(spTable.Indexes) {
+			spTable.Indexes = kept
+			conv.SpSchema[tableId] = spTable
+		}
+	}
 }
 
 func appendTableLevelIssue(conv *internal.Conv, tableId string, issue internal.SchemaIssue) {

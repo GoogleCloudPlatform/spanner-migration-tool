@@ -228,8 +228,15 @@ func TestE2E_CheckTableLimits(t *testing.T) {
 			dialect: constants.DIALECT_GOOGLESQL,
 			ddls: []string{generateCreateTableDdlWithPrimaryKeys("t1", 17)},
 
-			expectError: true,
-			expectErrorMessageContains: "too many keys",
+			// Only the first 16 key columns are kept in the primary key; the 17th
+			// stays on the table as a regular column, with a warning.
+			expectedNumberOfTablesCreated: 1,
+			expectedNumberOfColumnsPerTable: map[string]int64{"t1": 17},
+			expectedNumberOfPrimaryKeyColumnsPerTable: map[string]int64{"t1": 16},
+			// pg_dump tables get their id after their 17 columns.
+			expectedTableLevelSchemaIssues: map[string][]internal.SchemaIssue{
+				"t18": []internal.SchemaIssue{internal.PrimaryKeyTruncated},
+			},
 		},
 		{
 			name: "Postgres dialect with table with primary key with more than 16 columns",
@@ -237,8 +244,15 @@ func TestE2E_CheckTableLimits(t *testing.T) {
 			dialect: constants.DIALECT_POSTGRESQL,
 			ddls: []string{generateCreateTableDdlWithPrimaryKeys("t1", 17)},
 
-			expectError: true,
-			expectErrorMessageContains: "too many keys",
+			// Only the first 16 key columns are kept in the primary key; the 17th
+			// stays on the table as a regular column, with a warning.
+			expectedNumberOfTablesCreated: 1,
+			expectedNumberOfColumnsPerTable: map[string]int64{"t1": 17},
+			expectedNumberOfPrimaryKeyColumnsPerTable: map[string]int64{"t1": 16},
+			// pg_dump tables get their id after their 17 columns.
+			expectedTableLevelSchemaIssues: map[string][]internal.SchemaIssue{
+				"t18": []internal.SchemaIssue{internal.PrimaryKeyTruncated},
+			},
 		},
 		{
 			name: "Spanner dialect with table with primary key with exactly 16 columns",
@@ -466,8 +480,9 @@ func TestE2E_CheckIndexLimits(t *testing.T) {
 			dialect: constants.DIALECT_GOOGLESQL,
 			ddls: generateCreateTableDdlWithSingleIndexDdl("t1", 17),
 
-			expectError: true,
-			expectErrorMessageContains: "too many keys",
+			// The index is skipped and reported, so the schema is created
+			// without it instead of being rejected by Spanner.
+			expectError: false,
 		},
 		{
 			name: "Postgres dialect with table with index with more than 16 columns",
@@ -475,8 +490,9 @@ func TestE2E_CheckIndexLimits(t *testing.T) {
 			dialect: constants.DIALECT_POSTGRESQL,
 			ddls: generateCreateTableDdlWithSingleIndexDdl("t1", 17),
 
-			expectError: true,
-			expectErrorMessageContains: "too many keys",
+			// The index is skipped and reported, so the schema is created
+			// without it instead of being rejected by Spanner.
+			expectError: false,
 		},
 		{
 			name: "Spanner dialect with table with index with exactly 16 columns",
