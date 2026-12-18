@@ -642,8 +642,26 @@ func finalizeTableAutoGenAndIndexes(conv *internal.Conv, toddl ToDdl, srcTable s
 			continue
 		}
 		isPk := IsPrimaryKey(srcColId, srcTable)
-		autoGenCol, err := toddl.GetColumnAutoGen(conv, srcCol.AutoGen, srcColId, srcTable.Id)
 		issues := ti.ColumnLevelIssues[srcColId]
+		if srcCol.AutoGen.GenerationType == constants.SEQUENCE && colDef.T.Name != ddl.Int64 {
+			// Spanner sequences return INT64, so if FK type alignment changed this
+			// column away from INT64, skip attaching the sequence and report it.
+			if srcCol.UnmigratedSequence == "" {
+				srcCol.UnmigratedSequence = srcCol.AutoGen.Name
+				srcTable.ColDefs[srcColId] = srcCol
+				conv.SrcSchema[srcTable.Id] = srcTable
+			}
+			if !IsSchemaIssuePresent(issues, internal.DefaultValue) {
+				issues = append(issues, internal.DefaultValue)
+			}
+			if len(issues) > 0 {
+				ti.ColumnLevelIssues[srcColId] = issues
+			}
+			colDef.AutoGen = ddl.AutoGenCol{}
+			spColDef[srcColId] = colDef
+			continue
+		}
+		autoGenCol, err := toddl.GetColumnAutoGen(conv, srcCol.AutoGen, srcColId, srcTable.Id)
 		if autoGenCol == nil {
 			// The source returned no auto generation (e.g. an unsupported type):
 			// migrate the column without it instead of dereferencing nil.
@@ -680,6 +698,33 @@ func finalizeTableAutoGenAndIndexes(conv *internal.Conv, toddl ToDdl, srcTable s
 		}
 		colDef.AutoGen = *autoGenCol
 		spColDef[srcColId] = colDef
+	}
+
+	// Flag leading primary key columns populated by an unmigrated source sequence
+	// (e.g., Oracle BEFORE INSERT trigger or non-INT64 DEFAULT seq.NEXTVAL) as a
+	// potential Spanner write hotspot.
+	if leadingPkColId := firstPrimaryKeyColId(primaryKeys); leadingPkColId != "" {
+		if srcCol, ok := srcTable.ColDefs[leadingPkColId]; ok && (srcCol.SequenceTrigger != "" || srcCol.UnmigratedSequence != "") {
+			if spCol, ok := spColDef[leadingPkColId]; ok && spCol.AutoGen.GenerationType == "" {
+				issues := ti.ColumnLevelIssues[leadingPkColId]
+				if !IsSchemaIssuePresent(issues, internal.SequenceHotspot) {
+					ti.ColumnLevelIssues[leadingPkColId] = append(issues, internal.SequenceHotspot)
+				}
+			}
+		}
+	}
+
+	// Suggest a Spanner Row Deletion Policy (TTL) for RANGE-partitioned source
+	// tables whose partition key column maps to Spanner TIMESTAMP.
+	for _, cid := range spColIds {
+		if srcCol, ok := srcTable.ColDefs[cid]; ok && srcCol.IsRangePartitionKey {
+			if spCol, ok := spColDef[cid]; ok && spCol.T.Name == ddl.Timestamp {
+				issues := ti.ColumnLevelIssues[cid]
+				if !IsSchemaIssuePresent(issues, internal.RowDeletionPolicySuggestion) {
+					ti.ColumnLevelIssues[cid] = append(issues, internal.RowDeletionPolicySuggestion)
+				}
+			}
+		}
 	}
 
 	var spIndexes []ddl.CreateIndex
@@ -802,6 +847,21 @@ func convertTableForeignKeys(conv *internal.Conv, srcTable schema.Table, isResto
 		removeAllTableLevelIssue(conv, srcTable.Id, internal.ForeignKeyTypeMismatch)
 	}
 	return pending
+}
+
+// firstPrimaryKeyColId returns the column id of the leading primary key column
+// (lowest Order, preserving slice order on ties).
+func firstPrimaryKeyColId(pks []ddl.IndexKey) string {
+	first := -1
+	for i, pk := range pks {
+		if first == -1 || pk.Order < pks[first].Order {
+			first = i
+		}
+	}
+	if first == -1 {
+		return ""
+	}
+	return pks[first].ColId
 }
 
 // hasNonDefaultIdentityOptions reports whether the source identity column has a

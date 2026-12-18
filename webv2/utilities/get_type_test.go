@@ -137,6 +137,28 @@ func TestGetType(t *testing.T) {
 			wantErr:    false,
 			wantIssues: []internal.SchemaIssue{internal.CollationNotMigrated},
 		},
+		{
+			name:       "Oracle RANGE partition key keeps TTL suggestion when TIMESTAMP",
+			driver:     constants.ORACLE,
+			source:     constants.ORACLE,
+			dialect:    constants.DIALECT_GOOGLESQL,
+			srcCol:     schema.Column{Name: "event_ts", Type: schema.Type{Name: "TIMESTAMP(6)"}, IsRangePartitionKey: true},
+			newType:    ddl.Timestamp,
+			wantType:   ddl.Type{Name: ddl.Timestamp},
+			wantErr:    false,
+			wantIssues: []internal.SchemaIssue{internal.Datetime, internal.RowDeletionPolicySuggestion},
+		},
+		{
+			name:       "Oracle RANGE partition key drops TTL suggestion when changed to STRING",
+			driver:     constants.ORACLE,
+			source:     constants.ORACLE,
+			dialect:    constants.DIALECT_GOOGLESQL,
+			srcCol:     schema.Column{Name: "event_ts", Type: schema.Type{Name: "TIMESTAMP(6)"}, IsRangePartitionKey: true},
+			newType:    ddl.String,
+			wantType:   ddl.Type{Name: ddl.String, Len: ddl.MaxLength},
+			wantErr:    false,
+			wantIssues: []internal.SchemaIssue{internal.Widened},
+		},
 	}
 
 	for _, tc := range testCases {

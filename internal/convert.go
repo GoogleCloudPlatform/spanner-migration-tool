@@ -221,6 +221,8 @@ const (
 	ForeignKeyTypeMismatch
 	IdentityOptionsNotMigrated
 	CollationNotMigrated
+	SequenceHotspot
+	RowDeletionPolicySuggestion
 )
 
 const (
