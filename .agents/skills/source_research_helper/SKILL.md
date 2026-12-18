@@ -66,6 +66,24 @@ Programmatically extract and research a comprehensive list of all native datatyp
   - **Beam SchemaUtil**: Check `org.apache.beam.sdk.io.jdbc.SchemaUtil` to see how Beam maps standard JDBC types.
 - For every supported type, identify **ALL viable, structurally valid alternative Spanner mappings** (Scenario B) based on this research. Do not limit to just one alternative; list all possible fallback types (e.g., `INT64`, `STRING`, `FLOAT64` for numerical fallbacks).
 
+#### 2.5 Precision, Scale & Length Boundary Analysis (Mandatory for Parameterized Types)
+Many source databases define parameterized types (especially numeric types with precision/scale, parameterized floating-point types, and bounded string/binary types) whose optimal Spanner target type and overflow risk depend on precision, scale, or length. **Do NOT collapse all precision/scale variants of a parameterized type into a single generic row.**
+
+You MUST evaluate every parameterized type against **Cloud Spanner's exact bounds in both GoogleSQL and PostgreSQL dialects**:
+1. **Scaled / Exact Numeric Types (fixed-point / decimal / arbitrary-scale numeric types):**
+   - **Integer-fitting tier (`scale <= 0` and integer digits `p - s <= 18`):** Guaranteed to fit Spanner `INT64` / `PG.INT8` without overflow (the 19-digit max `9223372036854775807` cannot hold all 19-digit values, so 18 is the safe threshold). Suggest `INT64` / `PG.INT8` as the default mapping.
+   - **Within-Spanner-NUMERIC tier (`0 <= scale <= 9` and `p - s <= 29`, including `scale <= 0` with `19 <= p - s <= 29`):** Fits GoogleSQL `NUMERIC` (29 integer digits, 9 fractional digits) and PostgreSQL `PG.NUMERIC` (arbitrary precision) without overflow. Suggest `NUMERIC` / `PG.NUMERIC` cleanly.
+   - **Exceeds-GoogleSQL-NUMERIC / Unconstrained tier (`p - s > 29`, `scale > 9`, or bare unconstrained numeric with no precision):** Exceeds GoogleSQL `NUMERIC` bounds (overflow or fractional rounding risk in GoogleSQL), whereas PostgreSQL `PG.NUMERIC` supports arbitrary precision. Suggest `NUMERIC` / `PG.NUMERIC` (or `STRING` if mandated by source semantics) and explicitly document the GoogleSQL-only overflow/rounding risk in `Notes`.
+   - **Catalog aliases with missing precision and zero scale:** Check whether the source catalog normalizes integer aliases into a numeric type with NULL/omitted precision and scale `0`. Emit a dedicated row for such aliases so they are not misclassified as bare unconstrained decimals.
+   - **Fixed-scale currency types:** Keep currency types distinct from generic scaled numeric types if they always represent fractional amounts and should stay `NUMERIC` rather than splitting into `INT64`.
+2. **Parameterized Floating-Point Types:**
+   - Compare the source type's binary or decimal precision against IEEE 754 `FLOAT64` (53-bit significand) and `FLOAT32` (24-bit significand). When a parameterized float can exceed 53 binary bits, split the mapping into the lossless range (`FLOAT64` cleanly) vs the wider range (`FLOAT64` with a precision-loss note).
+3. **Character & Binary Length Semantics:**
+   - Verify whether the source system catalog reports string lengths in **characters** vs **bytes** (Spanner `STRING(n)` is measured in characters; `BYTES(n)` is in bytes) and document the exact catalog column to read.
+   - Identify unbounded / maximum-length sentinel values (such as negative sentinel lengths) and verify whether the source type's maximum capacity exceeds Spanner's cell limits (`STRING(2621440)` / `BYTES(10485760)`).
+   - Identify bounded or fixed-width binary types and note that Spanner PostgreSQL `PG.BYTEA` does not accept a length bound.
+4. **Emit Separate Rows Per Tier:** Whenever a source type's default Spanner type or overflow/precision behavior changes by precision or scale, create **separate rows** in the Data-Type Mapping Matrix with the precision/scale predicate explicitly in `Source Database Type / Alias` (e.g., `DECIMAL(p, s) [s<=0, p-s<=18]`, `DECIMAL(p, s) [0<=s<=9, p-s<=29]`, `DECIMAL(p, s) [p-s>29 or s>9]`). The downstream implementation skill reads these rows directly to build its precision classifier.
+
 ## 3. Creating the Logical Type Mapping Table
 Construct a markdown table containing exactly these columns:
 - `Mapping Category`
@@ -89,7 +107,15 @@ Construct a markdown table containing exactly these columns:
 - **Spanner GoogleSQL & PostgreSQL Alternative Datatypes:** List ALL viable, structurally valid alternative mappings for both dialects.
 - **Datastream Support Status:** Because our live templates rely on Datastream, you MUST explicitly verify each datatype against the official Google Cloud Datastream replication support documentation. If Datastream cannot currently pull this source datatype natively, we cannot migrate it in live pipelines. Mark this explicitly as 'Supported' or 'Unsupported' based purely on Datastream's capabilities.
 - **Edge Cases for Smoke Test:** You MUST explicitly perform research to definitively understand the specific architectural limits of the source database datatype first (evaluating the strict max precision bounds of a dialect's temporal type, or the max-byte boundary of its numeric type). Based purely on those discovered source limits, you MUST output an array of the *literal, raw test values* themselves that represent the extreme boundaries and edge cases. Do not write text instructions or hypotheses. These values will be extracted and directly fed into a downstream automated test runner. You MUST provide these test values for ALL datatypes, even if the type is marked as 'Unsupported' by Datastream or Spanner natively, so the testing pipeline can validate rejection handling or explicit workaround logic.
-- **Notes:** You MUST explicitly document in this column whether the Spanner mapping is a straightforward native 1-to-1 translation, OR document the precise workaround tricks required to achieve the mapping (e.g., storing a geometric shape as a JSON string).
+- **Notes:** You MUST explicitly document in this column:
+  1. Whether the Spanner mapping is a straightforward native 1-to-1 translation, OR the precise workaround/length/precision rule required (e.g., character-vs-byte length catalog column, unbounded-length sentinel handling, fixed byte width, storing a geometric shape as text/JSON).
+  2. **Factual semantic, range, or precision loss per dialect** so the downstream SMT implementation skill can attach the appropriate schema warnings — specifically note:
+     - **Numeric overflow or precision loss:** exceeds GoogleSQL `NUMERIC(29,9)` (GoogleSQL only; PG `NUMERIC` is arbitrary precision), unsigned integer overflow into signed `INT64`, or float precision > 53 binary bits.
+     - **Cell-size / LOB overflow:** source maximum size exceeds Spanner's 10MB cell limit (large text, binary, or document types).
+     - **Widening:** narrower integer types mapped to 8-byte `INT64`, interval/duration or row-identifier types mapped to unbounded strings.
+     - **Temporal semantics:** timezone-naive date/time mapped to an absolute instant (`TIMESTAMP`/`TIMESTAMPTZ`), vs timezone-aware type whose stored UTC offset/region is dropped in Spanner.
+     - **Other semantic loss:** unmigratable external locators or proprietary opaque types, fixed-width character blank-padding loss, or PostgreSQL `BYTEA` dropping bounded byte lengths.
+  *(Do NOT hard-code Go enum names in the matrix; describe the factual behavior so the matrix remains source-truth reusable across SMT, Dataflow, and docs.)*
 
 *Note: Do not put citations or sources inside the table itself. Instead, create a dedicated **"Citations & Sources"** section at the bottom of the artifact to list all URLs, JDBC docs, internal repos, and ecosystem tools you referenced during your research.*
 
@@ -104,11 +130,32 @@ You must explicitly research and evaluate the source database for all of the cri
 **Strict Category Names:** When populating the `Category` column in the matrix, you MUST strictly use exactly these 5 bolded category strings for the items listed beneath them. Downstream automated templates rigidly parse this output expecting these exact category strings. 
 However, **you are NOT restricted to only these categories.** You must research other core database functionalities (e.g., Stored Procedures, Views, Row-Level Security) or proprietary edge cases, map them to `Others` category, and append them to the report alongside these mandatory minimums.
 
-1. **Constraints**: Cascading Foreign Keys, Deferred Constraints, Check/Unique Constraints.
-2. **Indexes**: Partial/Filtered Indexes, Function-Based Indexes, Bitmap Indexes, Full-Text/Vector Indexes.
+1. **Constraints**:
+   - Foreign Key Referential Actions (`ON DELETE CASCADE` IS supported in Spanner GoogleSQL & PostgreSQL; `ON UPDATE` is `NO ACTION` only, and other actions map to `NO ACTION`).
+   - Deferred / Deferrable Constraints.
+   - Check Constraints (including whether the engine represents `NOT NULL` constraints as check constraints, and its identifier-quoting / string-escaping syntax).
+   - Unique Constraints (single-column & composite, nullable vs `NOT NULL`, and how they appear in system catalogs vs indexes).
+   - Disabled, Untrusted, or Unvalidated Constraints (FKs & CHECKs).
+2. **Indexes**:
+   - Primary-Key Backing Indexes vs Wider PK-Enforcing Indexes (whether the engine exposes a PK's underlying index in index catalogs, and whether a wider index can back a PK).
+   - Descending (`DESC`) Index Key Columns & Stored / Included Columns.
+   - Partial / Filtered Indexes (noting whether a `UNIQUE` index filtered strictly by `IS NOT NULL` on all key columns matches Spanner PostgreSQL's native behavior).
+   - Function-Based / Expression Indexes (and whether the engine creates hidden system columns for them).
+   - Disabled, Unusable, or Hypothetical Indexes.
+   - Specialized / Non-B-Tree Index Types (Bitmap, Full-Text, Vector, XML, Spatial, Columnstore, Hash, Domain, Clustered/LOB/etc.).
 3. **Transactions**: Transaction Isolation Levels (vs Strict Serializability), Pessimistic Locking (`SELECT FOR UPDATE`), Autonomous Transactions.
-4. **Storage**: Table Partitioning (Range/Hash/List), Temporary Tables (Global vs Session), Time Travel/Flashback, Change Data Capture (CDC), Object-Relational Collections.
-5. **Identity**: Sequences, Identity Columns / Auto-increment, UUID Generation.
+4. **Storage**:
+   - Table Partitioning (Range/Hash/List), Temporary Tables (Global vs Session).
+   - Engine-Internal / Backing Tables & Hidden / System / Unused Columns (any auxiliary tables or system-generated columns exposed in metadata catalogs) — document exact catalog filters and any **server-version differences** across supported versions.
+   - Default Value Expressions (literals, `NULL`, current-time functions, boolean defaults, sequence defaults) & Generated / Virtual / Computed Columns (`STORED`/`VIRTUAL`).
+   - Column Collations (default vs non-default, binary vs non-binary), Dynamic Data Masking, Temporal Tables / System Versioning, Table & Column Comments / Metadata Descriptions.
+   - Multi-Schema & Schema-Owner Separation (whether the login user can differ from the target schema owner, and how special-character or dotted identifiers behave).
+   - **Sharded Migration Support:** Explicitly evaluate whether sharded migration is in scope for this source (`Unsupported`, `Schema-Only`, or `Schema & Data`).
+   - Time Travel/Flashback, Change Data Capture (CDC), Object-Relational Collections.
+5. **Identity**:
+   - Standalone Sequences (including sequence-backed column defaults and case-sensitivity / quoting rules).
+   - Identity Columns / Auto-increment (including start/seed and increment options, and whether the engine permits identity on non-integer types).
+   - UUID Generation.
 
 ### 4.2 Programmatic Citation Validation & Matrix Construction
 - You must create a feature matrix constructed with the following exact column headers to account for Spanner's dual-dialect nature:
@@ -120,7 +167,7 @@ However, **you are NOT restricted to only these categories.** You must research 
   - `Notes (Spanner PostgreSQL)` (Dedicated architectural space to document limitations, workarounds, or application-tier refactoring requirements specific to Spanner PostgreSQL)
   - `Source DB Documentation URL` (Direct citation proving the source database's behavior)
   - `Spanner Documentation URL` (Direct citation proving Spanner's side of the support claim across dialects)
-- For every feature evaluated, you MUST populate both URL columns using search tools to prevent relying on internal LLM memory.
+- For every feature evaluated, you MUST populate both URL columns using search tools to prevent relying on internal LLM memory. Where a feature has tricky system-catalog extraction or server-version differences (e.g., catalog views added in newer versions, or disabled/hidden flags), note the exact catalog views/flags in the `Notes` columns so the implementation skill can query them accurately.
 
 ### 4.3 Open-Ended Proprietary Discovery
 - After completing the Master List, you must proactively execute searches for the source database's *"Architecture Overview"* or *"Release Notes"*.
