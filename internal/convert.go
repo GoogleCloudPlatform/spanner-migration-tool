@@ -67,6 +67,9 @@ type Conv struct {
 	DroppedDependents      map[string][]DroppedDependent    `json:",omitempty"` // Table id -> indexes and foreign keys dropped because a column they used was deleted.
 	SkippedNumericIndexes  map[string][]SkippedNumericIndex `json:",omitempty"` // Table id -> indexes skipped in PostgreSQL dialect because a key column is NUMERIC.
 	SkippedForeignKeys     map[string][]SkippedForeignKey   `json:",omitempty"` // Table id -> foreign keys skipped because their column types are incompatible with Spanner.
+	TruncatedPrimaryKeys   map[string][]string              `json:",omitempty"` // Table id -> ids of the columns removed from its primary key to fit Spanner's key column limit.
+	SkippedWideIndexes     map[string][]SkippedWideKey      `json:",omitempty"` // Table id -> indexes skipped because their key has more columns than Spanner allows.
+	SkippedWideForeignKeys map[string][]SkippedWideKey      `json:",omitempty"` // Table id -> foreign keys skipped because a backing index would have more key columns than Spanner allows.
 }
 
 // DroppedDependentKind is the kind of object recorded in DroppedDependent.
@@ -95,6 +98,15 @@ type SkippedNumericIndex struct {
 	Unique    bool
 	ColumnIds []string `json:",omitempty"`
 	Columns   []string
+}
+
+// SkippedWideKey records an index or foreign key that was skipped because its
+// key (for a foreign key, the key of an index Spanner creates to back it),
+// counting the primary key columns that Spanner adds to it, has more columns
+// than Spanner allows.
+type SkippedWideKey struct {
+	Name       string
+	KeyColumns int
 }
 
 // SkippedForeignKey records a source foreign key that was skipped because its
@@ -221,6 +233,9 @@ const (
 	ForeignKeyTypeMismatch
 	IdentityOptionsNotMigrated
 	CollationNotMigrated
+	PrimaryKeyTruncated
+	IndexKeyLimitExceeded
+	ForeignKeyKeyLimitExceeded
 )
 
 const (
