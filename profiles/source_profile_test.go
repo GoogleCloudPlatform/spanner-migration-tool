@@ -238,6 +238,33 @@ func TestNewSourceProfileFile(t *testing.T) {
 
 func TestNewSourceProfileConfigFile(t *testing.T) {
 	type validationFn func(SourceProfileConfig)
+	oracleCfgPath := filepath.Join(t.TempDir(), "oracle_shard_bulk.cfg")
+	oracleCfgJSON := `{
+		"configType": "bulk",
+		"shardConfigurationBulk": {
+			"schemaSource": {
+				"host": "127.0.0.1",
+				"user": "ADMIN",
+				"password": "secret",
+				"port": "1521",
+				"dbName": "XEPDB1",
+				"schema": "APP_SCHEMA"
+			},
+			"dataShards": [
+				{
+					"dataShardId": "ora-shard-1",
+					"host": "127.0.0.1",
+					"user": "ADMIN",
+					"password": "secret",
+					"port": "1521",
+					"dbName": "XEPDB1",
+					"schema": "SHARD1_SCHEMA"
+				}
+			]
+		}
+	}`
+	assert.NoError(t, os.WriteFile(oracleCfgPath, []byte(oracleCfgJSON), 0600))
+
 	testCases := []struct {
 		name          string
 		source        string
@@ -267,7 +294,41 @@ func TestNewSourceProfileConfigFile(t *testing.T) {
 			},
 		},
 		{
-			name:          "config for non-mysql",
+			name:          "bulk config for oracle with explicit schema",
+			source:        "oracle",
+			path:          oracleCfgPath,
+			errorExpected: false,
+			validationFn: func(spc SourceProfileConfig) {
+				assert.Equal(t, constants.BULK_MIGRATION, spc.ConfigType)
+				assert.Equal(t, "XEPDB1", spc.ShardConfigurationBulk.SchemaSource.DbName)
+				assert.Equal(t, "APP_SCHEMA", spc.ShardConfigurationBulk.SchemaSource.Schema)
+				assert.Len(t, spc.ShardConfigurationBulk.DataShards, 1)
+				assert.Equal(t, "SHARD1_SCHEMA", spc.ShardConfigurationBulk.DataShards[0].Schema)
+			},
+		},
+		{
+			name:          "bulk config for sqlserver",
+			source:        "sqlserver",
+			path:          filepath.Join("..", "test_data", "mysql_shard_bulk.cfg"),
+			errorExpected: false,
+			validationFn: func(spc SourceProfileConfig) {
+				assert.Equal(t, constants.BULK_MIGRATION, spc.ConfigType)
+				assert.NotEmpty(t, spc.ShardConfigurationBulk.SchemaSource.DbName)
+				assert.Len(t, spc.ShardConfigurationBulk.DataShards, 1)
+			},
+		},
+		{
+			name:          "bulk config for mssql alias",
+			source:        "mssql",
+			path:          filepath.Join("..", "test_data", "mysql_shard_bulk.cfg"),
+			errorExpected: false,
+			validationFn: func(spc SourceProfileConfig) {
+				assert.Equal(t, constants.BULK_MIGRATION, spc.ConfigType)
+				assert.Len(t, spc.ShardConfigurationBulk.DataShards, 1)
+			},
+		},
+		{
+			name:          "config for unsupported postgres",
 			source:        "postgres",
 			path:          "",
 			errorExpected: true,
@@ -440,6 +501,30 @@ func TestNewSourceProfileConnectionSqlServer(t *testing.T) {
 		assert.Equal(t, tc.errorExpected, sqlServer != nil, tc.name)
 		after()
 	}
+
+	t.Run("explicit password is not overwritten by MSSQL_SA_PASSWORD", func(t *testing.T) {
+		t.Setenv("MSSQL_SA_PASSWORD", "env-password")
+		sourceProfileDialect := SourceProfileDialectImpl{}
+		g := GetUtilInfoMock{}
+		setGetInfoMockValues(&g)
+		conn, err := sourceProfileDialect.NewSourceProfileConnectionSqlServer(map[string]string{
+			"host": "a", "user": "sa", "dbName": "shard1", "port": "1433", "password": "shard-password",
+		}, &g)
+		assert.NoError(t, err)
+		assert.Equal(t, "shard-password", conn.Pwd)
+	})
+
+	t.Run("empty password falls back to MSSQL_SA_PASSWORD", func(t *testing.T) {
+		t.Setenv("MSSQL_SA_PASSWORD", "env-password")
+		sourceProfileDialect := SourceProfileDialectImpl{}
+		g := GetUtilInfoMock{}
+		setGetInfoMockValues(&g)
+		conn, err := sourceProfileDialect.NewSourceProfileConnectionSqlServer(map[string]string{
+			"host": "a", "user": "sa", "dbName": "shard1", "port": "1433",
+		}, &g)
+		assert.NoError(t, err)
+		assert.Equal(t, "env-password", conn.Pwd)
+	})
 }
 
 // code for testing oracle connection
@@ -491,14 +576,27 @@ func TestNewSourceProfileConnectionOracle(t *testing.T) {
 			params:        map[string]string{"host": "a", "user": "b", "dbName": "c", "port": "d", "password": ""},
 			errorExpected: false,
 		},
+		{
+			name:          "optional schema provided",
+			params:        map[string]string{"host": "a", "user": "mig_ro_user", "dbName": "ORCLPDB1", "port": "1521", "password": "e", "schema": "APP_SCHEMA"},
+			errorExpected: false,
+		},
 	}
 
 	for _, tc := range testCases {
 		sourceProfileDialect := SourceProfileDialectImpl{}
 		g := GetUtilInfoMock{}
 		setGetInfoMockValues(&g)
-		_, oracleErr := sourceProfileDialect.NewSourceProfileConnectionOracle(tc.params, &g)
+		conn, oracleErr := sourceProfileDialect.NewSourceProfileConnectionOracle(tc.params, &g)
 		assert.Equal(t, tc.errorExpected, oracleErr != nil, tc.name)
+		if !tc.errorExpected {
+			expectedSchema := tc.params["schema"]
+			if expectedSchema == "" {
+				expectedSchema = tc.params["user"]
+			}
+			assert.Equal(t, tc.params["schema"], conn.Schema, tc.name)
+			assert.Equal(t, expectedSchema, conn.GetSchema(), tc.name)
+		}
 	}
 }
 
@@ -1036,6 +1134,27 @@ func TestToLegacyDriver(t *testing.T) {
 			errorExpected:  false,
 		},
 		{
+			name:           "source profile type CONFIG and source oracle",
+			srcDriver:      SourceProfile{Ty: SourceProfileTypeConfig},
+			source:         "oracle",
+			returnConstant: constants.ORACLE,
+			errorExpected:  false,
+		},
+		{
+			name:           "source profile type CONFIG and source sqlserver",
+			srcDriver:      SourceProfile{Ty: SourceProfileTypeConfig},
+			source:         "sqlserver",
+			returnConstant: constants.SQLSERVER,
+			errorExpected:  false,
+		},
+		{
+			name:           "source profile type CONFIG and source mssql",
+			srcDriver:      SourceProfile{Ty: SourceProfileTypeConfig},
+			source:         "mssql",
+			returnConstant: constants.SQLSERVER,
+			errorExpected:  false,
+		},
+		{
 			name:           "source profile type CONFIG and source invalid",
 			srcDriver:      SourceProfile{Ty: SourceProfileTypeConfig},
 			source:         "invalid",
@@ -1157,6 +1276,30 @@ func TestNewSourceProfile(t *testing.T) {
 		assert.Equal(t, SourceProfileType(tc.returnTy), res.Ty, tc.name)
 		assert.Equal(t, tc.errorExpected, err != nil, tc.name)
 	}
+
+	t.Run("explicit config param takes precedence when stdin is piped", func(t *testing.T) {
+		origPiped := filePipedToStdin
+		filePipedToStdin = func() bool { return true }
+		defer func() { filePipedToStdin = origPiped }()
+
+		n := MockNewSourceProfile{}
+		n.On("NewSourceProfileConfig").Return(SourceProfileConfig{}, nil)
+		res, err := NewSourceProfile("config=shard.cfg", "oracle", &n)
+		assert.NoError(t, err)
+		assert.Equal(t, SourceProfileType(SourceProfileTypeConfig), res.Ty)
+	})
+
+	t.Run("piped stdin without explicit file or config returns file profile", func(t *testing.T) {
+		origPiped := filePipedToStdin
+		filePipedToStdin = func() bool { return true }
+		defer func() { filePipedToStdin = origPiped }()
+
+		n := MockNewSourceProfile{}
+		n.On("NewSourceProfileFile").Return(SourceProfileFile{Format: "dump"})
+		res, err := NewSourceProfile("", "mysql", &n)
+		assert.NoError(t, err)
+		assert.Equal(t, SourceProfileType(SourceProfileTypeFile), res.Ty)
+	})
 }
 
 func TestNewSourceProfileConnectionCloudSQLMySQL_SecretManager(t *testing.T) {

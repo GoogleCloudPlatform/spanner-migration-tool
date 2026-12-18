@@ -63,6 +63,10 @@ func ApplyRule(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid rule data", http.StatusInternalServerError)
 			return
 		}
+		if internal.IsReservedIndexName(newIdx.Name) {
+			http.Error(w, fmt.Sprintf("Following name is reserved by Spanner and cannot be used as an index name: %s", newIdx.Name), http.StatusBadRequest)
+			return
+		}
 		addedIndex, err := addIndex(newIdx)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -90,13 +94,7 @@ func ApplyRule(w http.ResponseWriter, r *http.Request) {
 		rule.Data = colMaxLength
 		setSpColMaxLength(colMaxLength, rule.AssociatedObjects)
 	} else if rule.Type == constants.AddShardIdPrimaryKey {
-		d, err := json.Marshal(rule.Data)
-		if err != nil {
-			http.Error(w, "Invalid rule data", http.StatusInternalServerError)
-			return
-		}
-		var shardIdPrimaryKey types.ShardIdPrimaryKey
-		err = json.Unmarshal(d, &shardIdPrimaryKey)
+		shardIdPrimaryKey, err := decodeShardIdPrimaryKey(rule.Data)
 		if err != nil {
 			http.Error(w, "Invalid rule data", http.StatusInternalServerError)
 			return
@@ -199,13 +197,7 @@ func DropRule(w http.ResponseWriter, r *http.Request) {
 		}
 		revertSpColMaxLength(colMaxLength, rule.AssociatedObjects)
 	} else if rule.Type == constants.AddShardIdPrimaryKey {
-		d, err := json.Marshal(rule.Data)
-		if err != nil {
-			http.Error(w, "Invalid rule data", http.StatusInternalServerError)
-			return
-		}
-		var shardIdPrimaryKey types.ShardIdPrimaryKey
-		err = json.Unmarshal(d, &shardIdPrimaryKey)
+		shardIdPrimaryKey, err := decodeShardIdPrimaryKey(rule.Data)
 		if err != nil {
 			http.Error(w, "Invalid rule data", http.StatusInternalServerError)
 			return

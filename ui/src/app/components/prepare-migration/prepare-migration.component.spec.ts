@@ -117,4 +117,41 @@ describe('PrepareMigrationComponent', () => {
     expect(component.migrationModes).toEqual([MigrationModes.schemaOnly]);
     expect(component.selectedMigrationMode).toEqual(MigrationModes.schemaOnly);
   });
+
+  it('should restrict sharded Oracle and SQL Server to schemaOnly mode', () => {
+    for (const dbType of ['oracle', 'sqlserver']) {
+      fetchServiceSpy.getSourceDestinationSummary.mockReturnValue(of({
+        DatabaseType: dbType,
+        IsSharded: true,
+        ConnectionType: 'directConnect',
+        SourceDatabaseName: 'testdb',
+      } as ISessionSummary));
+
+      component.ngOnInit();
+
+      expect(component.migrationModes).toEqual([MigrationModes.schemaOnly]);
+      expect(component.selectedMigrationMode).toEqual(MigrationModes.schemaOnly);
+    }
+  });
+
+  it('should allow all migration modes for sharded MySQL and non-sharded Oracle', () => {
+    for (const tc of [
+      { DatabaseType: 'mysql', IsSharded: true },
+      { DatabaseType: 'oracle', IsSharded: false },
+    ]) {
+      fetchServiceSpy.getSourceDestinationSummary.mockReturnValue(of({
+        ...tc,
+        ConnectionType: 'directConnect',
+        SourceDatabaseName: 'testdb',
+      } as ISessionSummary));
+
+      component.ngOnInit();
+
+      expect(component.migrationModes).toEqual([
+        MigrationModes.schemaOnly,
+        MigrationModes.dataOnly,
+        MigrationModes.schemaAndData,
+      ]);
+    }
+  });
 });
