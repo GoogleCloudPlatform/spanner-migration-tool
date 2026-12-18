@@ -1216,6 +1216,89 @@ func notNullFilterKeyCoverage(filter string, columns []string) (onKeys, allKeys 
 	return true, true
 }
 
+// GetTemporalTables returns the tables with a SYSTEM_TIME period (sys.periods),
+// including those with system versioning off, and the history tables of
+// system-versioned tables (sys.tables.temporal_type 1), keyed by
+// common.TableKey (SQL Server 2016 and later). The source database maintains
+// the period columns and copies old rows of a system-versioned table into its
+// history table; Spanner has no equivalent, so this is reported, not migrated.
+func (isi InfoSchemaImpl) GetTemporalTables() (map[string]schema.TemporalTable, error) {
+	q := `
+		SELECT
+			SCHEMA_NAME(t.schema_id), t.name, t.temporal_type,
+			p.name, COL_NAME(p.object_id, p.start_column_id), COL_NAME(p.object_id, p.end_column_id),
+			OBJECT_SCHEMA_NAME(t.history_table_id), OBJECT_NAME(t.history_table_id),
+			SCHEMA_NAME(v.schema_id), v.name
+		FROM sys.tables AS t
+		LEFT JOIN sys.periods AS p ON p.object_id = t.object_id
+		LEFT JOIN sys.tables AS v ON v.history_table_id = t.object_id
+		WHERE t.temporal_type IN (1, 2) OR p.object_id IS NOT NULL;
+	`
+	rows, err := isi.Db.Query(q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	res := make(map[string]schema.TemporalTable)
+	for rows.Next() {
+		var schemaName, name string
+		var temporalType int64
+		var period, startCol, endCol, histSchema, histName, versionedSchema, versionedName sql.NullString
+		if err := rows.Scan(&schemaName, &name, &temporalType, &period, &startCol, &endCol, &histSchema, &histName, &versionedSchema, &versionedName); err != nil {
+			return nil, err
+		}
+		t := schema.TemporalTable{}
+		if period.Valid {
+			t.Periods = []schema.TemporalPeriod{{Name: period.String, StartColumn: startCol.String, EndColumn: endCol.String}}
+		}
+		if temporalType == 2 && histName.Valid {
+			t.HistoryTable = histSchema.String + "." + histName.String
+		}
+		if temporalType == 1 && versionedName.Valid {
+			t.HistoryOf = versionedSchema.String + "." + versionedName.String
+		}
+		res[common.TableKey(schemaName, name)] = t
+	}
+	return res, rows.Err()
+}
+
+// GetMaskedColumns returns the dynamic data masking function of each masked
+// column (sys.masked_columns, SQL Server 2016 and later), keyed by
+// common.TableKey and column name. Spanner has no column masking, so it is
+// reported, not migrated.
+func (isi InfoSchemaImpl) GetMaskedColumns() (map[string]map[string]string, error) {
+	q := `
+		SELECT OBJECT_SCHEMA_NAME(object_id), OBJECT_NAME(object_id), name, masking_function
+		FROM sys.masked_columns
+		WHERE is_masked = 1;
+	`
+	rows, err := isi.Db.Query(q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	res := make(map[string]map[string]string)
+	for rows.Next() {
+		var schemaName, tableName, colName string
+		var fn sql.NullString
+		if err := rows.Scan(&schemaName, &tableName, &colName, &fn); err != nil {
+			return nil, err
+		}
+		key := common.TableKey(schemaName, tableName)
+		if res[key] == nil {
+			res[key] = make(map[string]string)
+		}
+		// The function is shown in the report; a masked column is reported
+		// even if the function can't be read.
+		maskFn := strings.TrimSpace(fn.String)
+		if maskFn == "" {
+			maskFn = "masked"
+		}
+		res[key][colName] = maskFn
+	}
+	return res, rows.Err()
+}
+
 // tableHasPrimaryKey reports whether the table has a primary key. If that
 // can't be checked, it returns false, so that a filter is still reported.
 func (isi InfoSchemaImpl) tableHasPrimaryKey(table common.SchemaAndName) bool {
