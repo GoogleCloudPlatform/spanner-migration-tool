@@ -3396,3 +3396,115 @@ func TestUpdateForeignKeys_DropFirstOfThreeKeepsRemainingFks(t *testing.T) {
 	// Interleave suggestions are cleared from the dropped FK's own column.
 	assert.Empty(t, sessionState.Conv.SchemaIssues["t1"].ColumnLevelIssues["c1"])
 }
+
+// keyLimitConv returns a conv with table t1 whose primary key is c1, with
+// columns c2..c17, and a source index wide_idx (i1) on c2..c<1+numIdxCols>.
+func keyLimitConv(numIdxCols int) *internal.Conv {
+	conv := internal.MakeConv()
+	conv.Audit.MigrationType = migration.MigrationData_SCHEMA_ONLY.Enum()
+	srcTable := schema.Table{Name: "table1", Id: "t1", ColDefs: map[string]schema.Column{}, PrimaryKeys: []schema.Key{{ColId: "c1", Order: 1}}}
+	spTable := ddl.CreateTable{Name: "table1", Id: "t1", ColDefs: map[string]ddl.ColumnDef{}, PrimaryKeys: []ddl.IndexKey{{ColId: "c1", Order: 1}}}
+	for i := 1; i <= 17; i++ {
+		id := fmt.Sprintf("c%d", i)
+		srcTable.ColIds = append(srcTable.ColIds, id)
+		srcTable.ColDefs[id] = schema.Column{Name: id, Id: id, Type: schema.Type{Name: "bigint"}}
+		spTable.ColIds = append(spTable.ColIds, id)
+		spTable.ColDefs[id] = ddl.ColumnDef{Name: id, Id: id, T: ddl.Type{Name: ddl.Int64}}
+	}
+	idx := schema.Index{Name: "wide_idx", Id: "i1"}
+	for i := 1; i <= numIdxCols; i++ {
+		idx.Keys = append(idx.Keys, schema.Key{ColId: fmt.Sprintf("c%d", i+1), Order: i})
+	}
+	srcTable.Indexes = []schema.Index{idx}
+	conv.SrcSchema["t1"] = srcTable
+	conv.SpSchema["t1"] = spTable
+	conv.UsedNames = map[string]bool{"table1": true}
+	return conv
+}
+
+func TestRestoreSecondaryIndex_KeyColumnLimit(t *testing.T) {
+	sessionState := session.GetSessionState()
+	sessionState.Driver = constants.MYSQL
+	restore := func() *httptest.ResponseRecorder {
+		req, err := http.NewRequest("POST", "/restore/secondaryIndex?tableId=t1&indexId=i1", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		http.HandlerFunc(api.RestoreSecondaryIndex).ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 16 index columns plus the primary key column: the index is restored
+	// with its last key column cut, replacing the earlier record of it.
+	conv := keyLimitConv(16)
+	conv.TruncatedIndexes = map[string][]internal.TruncatedIndex{"t1": {{Name: "wide_idx", KeyColumns: 17, Skipped: true}}}
+	conv.SchemaIssues["t1"] = internal.TableIssues{TableLevelIssues: []internal.SchemaIssue{internal.IndexKeyTruncated}}
+	sessionState.Conv = conv
+	rr := restore()
+	assert.Equal(t, http.StatusOK, rr.Code)
+	indexes := sessionState.Conv.SpSchema["t1"].Indexes
+	assert.Equal(t, 1, len(indexes))
+	assert.Equal(t, 15, len(indexes[0].Keys))
+	assert.Equal(t, []internal.TruncatedIndex{{Name: "wide_idx", KeyColumns: 17, RemovedColIds: []string{"c17"}}}, sessionState.Conv.TruncatedIndexes["t1"])
+	assert.Equal(t, []internal.SchemaIssue{internal.IndexKeyTruncated}, sessionState.Conv.SchemaIssues["t1"].TableLevelIssues)
+	assert.True(t, sessionState.Conv.UsedNames["wide_idx"])
+
+	// An index that now fits is restored whole, and is no longer reported.
+	conv = keyLimitConv(15)
+	conv.TruncatedIndexes = map[string][]internal.TruncatedIndex{"t1": {{Name: "wide_idx", KeyColumns: 17, RemovedColIds: []string{"c17"}}}}
+	conv.SchemaIssues["t1"] = internal.TableIssues{TableLevelIssues: []internal.SchemaIssue{internal.IndexKeyTruncated}}
+	sessionState.Conv = conv
+	rr = restore()
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Equal(t, 15, len(sessionState.Conv.SpSchema["t1"].Indexes[0].Keys))
+	assert.Empty(t, sessionState.Conv.TruncatedIndexes)
+	assert.Nil(t, sessionState.Conv.SchemaIssues["t1"].TableLevelIssues)
+
+	// With a 16-column primary key not even the first index column fits:
+	// refused, without registering the index name.
+	conv = keyLimitConv(16)
+	spTable := conv.SpSchema["t1"]
+	spTable.PrimaryKeys = nil
+	for i := 1; i <= 16; i++ {
+		spTable.PrimaryKeys = append(spTable.PrimaryKeys, ddl.IndexKey{ColId: fmt.Sprintf("c%d", i), Order: i})
+	}
+	conv.SpSchema["t1"] = spTable
+	srcTable := conv.SrcSchema["t1"]
+	srcTable.Indexes[0].Keys = []schema.Key{{ColId: "c17", Order: 1}}
+	conv.SrcSchema["t1"] = srcTable
+	sessionState.Conv = conv
+	rr = restore()
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Contains(t, rr.Body.String(), "Spanner allows at most 16")
+	assert.Empty(t, sessionState.Conv.SpSchema["t1"].Indexes)
+	assert.Equal(t, map[string]bool{"table1": true}, sessionState.Conv.UsedNames)
+}
+
+func TestUpdateIndexes_KeyColumnLimit(t *testing.T) {
+	sessionState := session.GetSessionState()
+	conv := keyLimitConv(1)
+	spTable := conv.SpSchema["t1"]
+	spTable.Indexes = []ddl.CreateIndex{{Name: "wide_idx", Id: "i1", TableId: "t1", Keys: []ddl.IndexKey{{ColId: "c2", Order: 1}}}}
+	conv.SpSchema["t1"] = spTable
+	sessionState.Conv = conv
+
+	// 16 index columns plus the primary key column.
+	newIndex := ddl.CreateIndex{Name: "wide_idx", Id: "i1", TableId: "t1"}
+	for i := 1; i <= 16; i++ {
+		newIndex.Keys = append(newIndex.Keys, ddl.IndexKey{ColId: fmt.Sprintf("c%d", i+1), Order: i})
+	}
+	body, err := json.Marshal([]ddl.CreateIndex{newIndex})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest("POST", "/update/indexes?table=t1", bytes.NewBuffer(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	http.HandlerFunc(api.UpdateIndexes).ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Contains(t, rr.Body.String(), "Spanner allows at most 16")
+	assert.Equal(t, []ddl.IndexKey{{ColId: "c2", Order: 1}}, sessionState.Conv.SpSchema["t1"].Indexes[0].Keys)
+}
