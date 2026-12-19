@@ -1,10 +1,12 @@
 # --- Go Builder Stage ---
-FROM golang:1.25-bullseye AS go-builder
+FROM google-go.pkg.dev/golang:1.26.12 AS go-builder
 
 # Disable cgo to remove gcc dependency
 ENV CGO_ENABLED=0
 
-RUN apt-get update && apt-get install -y git
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends git && \
+    rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
@@ -17,7 +19,11 @@ WORKDIR /app/zdm-proxy/proxy
 RUN go build -o zdm-proxy
 
 # --- Java Builder Stage ---
-FROM maven:3.9-eclipse-temurin-17 AS java-builder
+FROM marketplace.gcr.io/google/debian12:latest AS java-builder
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends git maven openjdk-17-jdk-headless && \
+    rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
@@ -31,12 +37,20 @@ WORKDIR /app/java-spanner-cassandra
 RUN mvn clean install -DskipTests
 
 # --- Final Image ---
-FROM alpine:3.23
+FROM marketplace.gcr.io/google/debian12:latest
 
-# Install bash, ca-certificates, curl, jq, openssl, gettext (for envsubst), and Java 17 JRE
-RUN apk update && \
-    apk upgrade && \
-    apk add --no-cache bash ca-certificates curl jq openssl gettext openjdk17-jre
+# Install bash, ca-certificates, curl, jq, openssl, gettext-base (for envsubst), and Java 17 JRE
+RUN apt-get update && \
+    apt-get upgrade -y && \
+    apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      curl \
+      jq \
+      openssl \
+      gettext-base \
+      openjdk-17-jre-headless && \
+    rm -rf /var/lib/apt/lists/*
 
 EXPOSE 9042 14002
 
