@@ -197,4 +197,14 @@ func getDbNameFromSQLConnectionStr(driver, sqlConnectionStr string) string {
 	return ""
 }
 
+// getOracleSchemaOwner returns the uppercased Oracle schema owner to introspect.
+// If sourceProfile specifies an explicit schema, that value is used; otherwise
+// it falls back to the JDBC login username extracted from sqlConnectionStr.
+func getOracleSchemaOwner(sourceProfile profiles.SourceProfile, sqlConnectionStr string) string {
+	if schema := strings.TrimSpace(sourceProfile.Conn.Oracle.Schema); schema != "" {
+		return strings.ToUpper(schema)
+	}
+	return strings.ToUpper(getDbNameFromSQLConnectionStr(constants.ORACLE, sqlConnectionStr))
+}
+
 

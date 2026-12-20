@@ -9,6 +9,7 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	sources "github.com/GoogleCloudPlatform/spanner-migration-tool/assessment/sources"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/assessment/sources/mysql"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/assessment/sources/oracle"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/assessment/utils"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
@@ -92,6 +93,35 @@ func TestGetInfoSchema(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, infoSchemaMySQL)
 	assert.IsType(t, mysql.InfoSchemaImpl{}, infoSchemaMySQL)
+
+	sourceProfileOracleExplicitSchema := profiles.SourceProfile{
+		Driver: constants.ORACLE,
+		Conn: profiles.SourceProfileConnection{
+			Oracle: profiles.SourceProfileConnectionOracle{
+				User:   "mig_ro_user",
+				Db:     "XEPDB1",
+				Schema: "app_schema",
+			},
+		},
+	}
+	infoSchemaOracleExplicit, err := getInfoSchema(db, sourceProfileOracleExplicitSchema)
+	assert.NoError(t, err)
+	assert.IsType(t, oracle.InfoSchemaImpl{}, infoSchemaOracleExplicit)
+	assert.Equal(t, "APP_SCHEMA", infoSchemaOracleExplicit.(oracle.InfoSchemaImpl).DbName)
+
+	sourceProfileOracleDefaultSchema := profiles.SourceProfile{
+		Driver: constants.ORACLE,
+		Conn: profiles.SourceProfileConnection{
+			Oracle: profiles.SourceProfileConnectionOracle{
+				User: "mig_ro_user",
+				Db:   "XEPDB1",
+			},
+		},
+	}
+	infoSchemaOracleDefault, err := getInfoSchema(db, sourceProfileOracleDefaultSchema)
+	assert.NoError(t, err)
+	assert.IsType(t, oracle.InfoSchemaImpl{}, infoSchemaOracleDefault)
+	assert.Equal(t, "MIG_RO_USER", infoSchemaOracleDefault.(oracle.InfoSchemaImpl).DbName)
 
 	sourceProfileUnsupported := profiles.SourceProfile{
 		Driver: "unsupported",
