@@ -22,13 +22,21 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/migration_core/internal/store"
 )
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	context.AfterFunc(ctx, stop)
-	if err := run(ctx, os.Getenv, net.Listen, logger); err != nil {
+	d := deps{
+		getenv:             os.Getenv,
+		listen:             net.Listen,
+		logger:             logger,
+		setUpStateDatabase: store.SetUpStateDatabase,
+	}
+	if err := run(ctx, d); err != nil {
 		logger.Error("migration-core exited with error", "error", err)
 		os.Exit(1)
 	}
