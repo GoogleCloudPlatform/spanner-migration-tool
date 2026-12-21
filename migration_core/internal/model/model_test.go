@@ -29,8 +29,10 @@ func TestAppErrorConstructors(t *testing.T) {
 		wantCode   string
 	}{
 		{"BadRequest", BadRequest("BAD", "bad input", map[string]string{"f": "x"}), http.StatusBadRequest, "BAD"},
+		{"Forbidden", Forbidden("FORBID", "no", nil), http.StatusForbidden, "FORBID"},
 		{"NotFound", NotFound("missing"), http.StatusNotFound, "NOT_FOUND"},
 		{"Conflict", Conflict("CONF", "conflict", nil), http.StatusConflict, "CONF"},
+		{"Gone", Gone("EXPIRED", "gone", nil), http.StatusGone, "EXPIRED"},
 		{"PreconditionFailed", PreconditionFailed("PRE", "not ready", nil), http.StatusPreconditionFailed, "PRE"},
 	}
 
