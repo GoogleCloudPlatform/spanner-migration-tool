@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -53,6 +54,83 @@ func TestListenPort(t *testing.T) {
 				t.Errorf("listenPort(%q) = %q, want %q", tc.raw, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRunMigrateSchema(t *testing.T) {
+	t.Parallel()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	mapEnv := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	t.Run("ForwardsConfigWithCoreProjectPrecedence", func(t *testing.T) {
+		t.Parallel()
+		var gotProj, gotInst, gotDB string
+		err := runMigrateSchema(t.Context(), mapEnv(map[string]string{
+			"CORE_PROJECT_ID":       "my-proj",
+			"GOOGLE_CLOUD_PROJECT":  "other-proj",
+			"CORE_SPANNER_INSTANCE": "my-inst",
+			"CORE_SPANNER_DATABASE": "my-db",
+		}), logger, func(_ context.Context, proj, inst, db string) error {
+			gotProj, gotInst, gotDB = proj, inst, db
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runMigrateSchema() unexpected error: %v", err)
+		}
+		if gotProj != "my-proj" || gotInst != "my-inst" || gotDB != "my-db" {
+			t.Errorf("called with (%q, %q, %q), want (my-proj, my-inst, my-db)", gotProj, gotInst, gotDB)
+		}
+	})
+
+	t.Run("FallsBackToGoogleCloudProject", func(t *testing.T) {
+		t.Parallel()
+		var gotProj string
+		err := runMigrateSchema(t.Context(), mapEnv(map[string]string{
+			"GOOGLE_CLOUD_PROJECT":  "fallback-proj",
+			"CORE_SPANNER_INSTANCE": "my-inst",
+			"CORE_SPANNER_DATABASE": "my-db",
+		}), logger, func(_ context.Context, proj, _, _ string) error {
+			gotProj = proj
+			return nil
+		})
+		if err != nil || gotProj != "fallback-proj" {
+			t.Fatalf("runMigrateSchema() = (proj=%q, err=%v), want (fallback-proj, nil)", gotProj, err)
+		}
+	})
+
+	t.Run("MissingConfigAndErrorPropagation", func(t *testing.T) {
+		t.Parallel()
+		if err := runMigrateSchema(t.Context(), mapEnv(map[string]string{}), logger, nil); err == nil {
+			t.Error("expected error on missing env vars, got nil")
+		}
+		wantErr := errors.New("ddl failed")
+		err := runMigrateSchema(t.Context(), mapEnv(map[string]string{
+			"CORE_PROJECT_ID":       "p",
+			"CORE_SPANNER_INSTANCE": "i",
+			"CORE_SPANNER_DATABASE": "d",
+		}), logger, func(context.Context, string, string, string) error {
+			return wantErr
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("runMigrateSchema() err = %v, want wrapped %v", err, wantErr)
+		}
+	})
+}
+
+func TestParseFlags(t *testing.T) {
+	t.Parallel()
+
+	if got, err := parseFlags([]string{"--migrate-schema"}, io.Discard); err != nil || !got {
+		t.Errorf("parseFlags(--migrate-schema) = (%v, %v), want (true, nil)", got, err)
+	}
+	if got, err := parseFlags(nil, io.Discard); err != nil || got {
+		t.Errorf("parseFlags(nil) = (%v, %v), want (false, nil)", got, err)
+	}
+	if _, err := parseFlags([]string{"extra"}, io.Discard); err == nil {
+		t.Error("parseFlags(extra) expected error, got nil")
 	}
 }
 

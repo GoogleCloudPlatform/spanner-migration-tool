@@ -19,7 +19,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -29,6 +31,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/migration_core/internal/store"
 )
 
 const defaultPort = "8080"
@@ -38,28 +42,85 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
-	// Cloud Run injects PORT; fail fast before binding if it is outside 1..65535.
-	port, err := listenPort(os.Getenv("PORT"))
+	migrateSchema, err := parseFlags(os.Args[1:], os.Stderr)
 	if err != nil {
-		logger.Error("invalid configuration", "error", err)
-		os.Exit(1)
-	}
-
-	ln, err := net.Listen("tcp", ":"+port)
-	if err != nil {
-		logger.Error("failed to listen", "port", port, "error", err)
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		logger.Error("invalid flags", "error", err)
 		os.Exit(1)
 	}
 
 	// Unregister the signal handler as soon as shutdown starts so a second signal force-exits.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	context.AfterFunc(ctx, stop)
+
+	if migrateSchema {
+		if err := runMigrateSchema(ctx, os.Getenv, logger, store.MigrateSchema); err != nil {
+			stop()
+			logger.Error("schema migration failed", "error", err)
+			os.Exit(1)
+		}
+		stop()
+		return
+	}
+
+	// Cloud Run injects PORT; fail fast before binding if it is outside 1..65535.
+	port, err := listenPort(os.Getenv("PORT"))
+	if err != nil {
+		stop()
+		logger.Error("invalid configuration", "error", err)
+		os.Exit(1)
+	}
+
+	ln, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		stop()
+		logger.Error("failed to listen", "port", port, "error", err)
+		os.Exit(1)
+	}
+
 	if err := serve(ctx, ln, logger); err != nil {
 		stop()
 		logger.Error("server exited with error", "error", err)
 		os.Exit(1)
 	}
 	stop()
+}
+
+func parseFlags(args []string, usageOut io.Writer) (bool, error) {
+	fs := flag.NewFlagSet("migration-core", flag.ContinueOnError)
+	fs.SetOutput(usageOut)
+	migrateSchema := fs.Bool("migrate-schema", false, "create Core's 3 internal Spanner state tables and exit")
+	if err := fs.Parse(args); err != nil {
+		return false, err
+	}
+	if fs.NArg() > 0 {
+		return false, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	return *migrateSchema, nil
+}
+
+func runMigrateSchema(ctx context.Context, getenv func(string) string, logger *slog.Logger, migrate func(context.Context, string, string, string) error) error {
+	projectID := strings.TrimSpace(getenv("CORE_PROJECT_ID"))
+	if projectID == "" {
+		projectID = strings.TrimSpace(getenv("GOOGLE_CLOUD_PROJECT"))
+	}
+	instanceID := strings.TrimSpace(getenv("CORE_SPANNER_INSTANCE"))
+	databaseID := strings.TrimSpace(getenv("CORE_SPANNER_DATABASE"))
+	if projectID == "" || instanceID == "" || databaseID == "" {
+		return fmt.Errorf("missing required configuration: CORE_PROJECT_ID=%q CORE_SPANNER_INSTANCE=%q CORE_SPANNER_DATABASE=%q",
+			projectID, instanceID, databaseID)
+	}
+	if err := migrate(ctx, projectID, instanceID, databaseID); err != nil {
+		return fmt.Errorf("migrate schema: %w", err)
+	}
+	logger.Info("schema migration complete",
+		"project_id", projectID,
+		"spanner_instance", instanceID,
+		"spanner_database", databaseID,
+	)
+	return nil
 }
 
 func listenPort(raw string) (string, error) {
