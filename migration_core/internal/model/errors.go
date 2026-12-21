@@ -1,0 +1,48 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package model defines the persisted domain state and error envelopes shared across Migration Core.
+package model
+
+import (
+	"fmt"
+	"net/http"
+)
+
+// AppError is the canonical structured error envelope returned by Migration Core operations.
+type AppError struct {
+	HTTPStatus int    `json:"http_status"`
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	Details    any    `json:"details,omitempty"`
+}
+
+func (e *AppError) Error() string {
+	return fmt.Sprintf("%s: %s", e.Code, e.Message)
+}
+
+// BadRequest constructs a 400 AppError.
+func BadRequest(code, msg string, details any) *AppError {
+	return &AppError{HTTPStatus: http.StatusBadRequest, Code: code, Message: msg, Details: details}
+}
+
+// NotFound constructs a 404 AppError.
+func NotFound(msg string) *AppError {
+	return &AppError{HTTPStatus: http.StatusNotFound, Code: "NOT_FOUND", Message: msg}
+}
+
+// Conflict constructs a 409 AppError.
+func Conflict(code, msg string, details any) *AppError {
+	return &AppError{HTTPStatus: http.StatusConflict, Code: code, Message: msg, Details: details}
+}
