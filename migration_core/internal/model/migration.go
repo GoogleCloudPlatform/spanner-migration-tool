@@ -105,6 +105,10 @@ type Migration struct {
 	CutoverCompleted      bool                           `json:"cutover_completed"`
 	PinnedTemplateVersion string                         `json:"pinned_template_version"`
 	ActiveOperation       *ActiveOperation               `json:"active_operation,omitempty"`
+	Source                SourceConfig                   `json:"source"`
+	Target                TargetConfig                   `json:"target"`
+	Environment           Environment                    `json:"environment"`
+	ExecutionConfig       ExecutionConfig                `json:"execution_config"`
 	Approvals             Approvals                      `json:"approvals"`
 	Stages                StageRecords                   `json:"stages"`
 	CreatedResources      CreatedResources               `json:"created_resources"`
