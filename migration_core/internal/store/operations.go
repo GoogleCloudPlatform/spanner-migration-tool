@@ -55,6 +55,16 @@ func operationNullJSON(raw json.RawMessage) spanner.NullJSON {
 	return spanner.NullJSON{Value: raw, Valid: true}
 }
 
+func operationInsertMutation(migrationID string, rec model.OperationRecord) *spanner.Mutation {
+	return spanner.Insert(OperationsTable, []string{
+		"MigrationId", "OperationId", "RequestId", "Type", "RequestHash",
+		"Status", "Summary", "ResultJson", "CreatedAt", "UpdatedAt",
+	}, []any{
+		migrationID, rec.OperationID, rec.RequestID, rec.Type, rec.RequestHash,
+		rec.Status, rec.Summary, operationNullJSON(rec.ResultJSON), rec.CreatedAt, rec.UpdatedAt,
+	})
+}
+
 func operationUpdateMutation(migrationID string, rec model.OperationRecord) *spanner.Mutation {
 	return spanner.Update(OperationsTable,
 		[]string{"MigrationId", "OperationId", "Status", "Summary", "ResultJson", "UpdatedAt"},
@@ -83,6 +93,28 @@ func readOperationsTx(ctx context.Context, tx spannerQueryTx, migrationID string
 		}
 		ops = append(ops, rec)
 	}
+}
+
+func findOperationByRequestIDTx(ctx context.Context, tx spannerQueryTx, migrationID, requestID string) (*model.OperationRecord, error) {
+	iter := tx.Query(ctx, spanner.Statement{
+		SQL: `SELECT ` + operationSelectCols + `
+			FROM Operations@{FORCE_INDEX=OperationsByRequestId}
+			WHERE MigrationId = @m AND RequestId = @r`,
+		Params: map[string]any{"m": migrationID, "r": requestID},
+	})
+	defer iter.Stop()
+	row, err := iter.Next()
+	if errors.Is(err, iterator.Done) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query Operation %q/request=%q: %w", migrationID, requestID, err)
+	}
+	rec, err := scanOperationRow(row)
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
 }
 
 func readOperationByIDTx(ctx context.Context, tx spannerQueryTx, migrationID, operationID string) (*model.OperationRecord, error) {

@@ -46,3 +46,8 @@ func NotFound(msg string) *AppError {
 func Conflict(code, msg string, details any) *AppError {
 	return &AppError{HTTPStatus: http.StatusConflict, Code: code, Message: msg, Details: details}
 }
+
+// PreconditionFailed constructs a 412 AppError.
+func PreconditionFailed(code, msg string, details any) *AppError {
+	return &AppError{HTTPStatus: http.StatusPreconditionFailed, Code: code, Message: msg, Details: details}
+}
