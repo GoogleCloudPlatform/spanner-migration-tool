@@ -354,6 +354,13 @@ func runStateStoreContractTests(t *testing.T, newStore func(t *testing.T) StateS
 	})
 }
 
+func TestMemoryStoreContract(t *testing.T) {
+	t.Parallel()
+	runStateStoreContractTests(t, func(*testing.T) StateStore {
+		return NewMemoryStore()
+	})
+}
+
 func TestSpannerStoreContractOmni(t *testing.T) {
 	projectID, instanceID := spannerTestConfig(t)
 
