@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -107,7 +108,8 @@ func TestServeClosedListener(t *testing.T) {
 func TestRunInvalidPort(t *testing.T) {
 	t.Parallel()
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	if err := run(t.Context(), func(string) string { return "not-a-port" }, net.Listen, logger); err == nil {
+	noopMigrate := func(context.Context, string, string, string) error { return nil }
+	if err := run(t.Context(), nil, io.Discard, func(string) string { return "not-a-port" }, net.Listen, logger, noopMigrate); err == nil {
 		t.Fatal("run with invalid PORT expected error, got nil")
 	}
 }
@@ -121,10 +123,48 @@ func TestRunDefaultPortAndCanceledContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := run(ctx, func(string) string { return "" }, listen, slog.New(slog.NewJSONHandler(io.Discard, nil))); err != nil {
+	noopMigrate := func(context.Context, string, string, string) error { return nil }
+	if err := run(ctx, nil, io.Discard, func(string) string { return "" }, listen, slog.New(slog.NewJSONHandler(io.Discard, nil)), noopMigrate); err != nil {
 		t.Fatalf("run with default port: %v", err)
 	}
 	if gotAddr != ":"+defaultPort {
 		t.Errorf("listen addr = %q, want :%s", gotAddr, defaultPort)
+	}
+}
+
+func TestRunMigrateSchema(t *testing.T) {
+	t.Parallel()
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	noopMigrate := func(context.Context, string, string, string) error { return nil }
+
+	if err := run(t.Context(), []string{"--unknown"}, io.Discard, func(string) string { return "" }, net.Listen, logger, noopMigrate); err == nil {
+		t.Error("unknown flag expected error")
+	}
+	if err := run(t.Context(), []string{"extra"}, io.Discard, func(string) string { return "" }, net.Listen, logger, noopMigrate); err == nil {
+		t.Error("positional arg expected error")
+	}
+	if err := run(t.Context(), []string{"--migrate-schema"}, io.Discard, func(string) string { return "" }, net.Listen, logger, noopMigrate); err == nil {
+		t.Error("missing env expected error")
+	}
+
+	env := map[string]string{
+		"GOOGLE_CLOUD_PROJECT":  "fallback-proj",
+		"CORE_SPANNER_INSTANCE": "inst-1",
+		"CORE_SPANNER_DATABASE": "db-1",
+	}
+	var gotProj, gotInst, gotDB string
+	if err := run(t.Context(), []string{"--migrate-schema"}, io.Discard, func(k string) string { return env[k] }, net.Listen, logger,
+		func(_ context.Context, proj, inst, db string) error {
+			gotProj, gotInst, gotDB = proj, inst, db
+			return nil
+		}); err != nil {
+		t.Fatalf("run(--migrate-schema): %v", err)
+	}
+	if gotProj != "fallback-proj" || gotInst != "inst-1" || gotDB != "db-1" {
+		t.Errorf("migrate called with (%q, %q, %q)", gotProj, gotInst, gotDB)
+	}
+	if err := run(t.Context(), []string{"--migrate-schema"}, io.Discard, func(k string) string { return env[k] }, net.Listen, logger,
+		func(context.Context, string, string, string) error { return errors.New("boom") }); err == nil {
+		t.Error("migrate error expected failure")
 	}
 }

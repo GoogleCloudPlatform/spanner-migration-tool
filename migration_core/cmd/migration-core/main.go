@@ -17,18 +17,25 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"log/slog"
 	"net"
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/migration_core/internal/store"
 )
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	context.AfterFunc(ctx, stop)
-	if err := run(ctx, os.Getenv, net.Listen, logger); err != nil {
+	if err := run(ctx, os.Args[1:], os.Stderr, os.Getenv, net.Listen, logger, store.MigrateSchema); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		logger.Error("migration-core exited with error", "error", err)
 		os.Exit(1)
 	}

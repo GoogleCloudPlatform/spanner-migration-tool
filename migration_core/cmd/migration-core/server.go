@@ -17,10 +17,13 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -29,7 +32,22 @@ const defaultPort = "8080"
 // listenFunc matches net.Listen; tests replace it to avoid binding a fixed port.
 type listenFunc func(network, address string) (net.Listener, error)
 
-func run(ctx context.Context, getenv func(string) string, listen listenFunc, logger *slog.Logger) error {
+func run(
+	ctx context.Context,
+	args []string,
+	usageOut io.Writer,
+	getenv func(string) string,
+	listen listenFunc,
+	logger *slog.Logger,
+	migrate func(context.Context, string, string, string) error,
+) error {
+	migrateSchema, err := parseFlags(args, usageOut)
+	if err != nil {
+		return err
+	}
+	if migrateSchema {
+		return runMigrateSchema(ctx, getenv, logger, migrate)
+	}
 	port := getenv("PORT")
 	if port == "" {
 		port = defaultPort
@@ -39,6 +57,41 @@ func run(ctx context.Context, getenv func(string) string, listen listenFunc, log
 		return fmt.Errorf("listen on port %s: %w", port, err)
 	}
 	return serve(ctx, ln, logger)
+}
+
+func parseFlags(args []string, usageOut io.Writer) (bool, error) {
+	fs := flag.NewFlagSet("migration-core", flag.ContinueOnError)
+	fs.SetOutput(usageOut)
+	migrateSchema := fs.Bool("migrate-schema", false, "create Core's 3 internal Spanner state tables and exit")
+	if err := fs.Parse(args); err != nil {
+		return false, err
+	}
+	if fs.NArg() > 0 {
+		return false, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	return *migrateSchema, nil
+}
+
+func runMigrateSchema(ctx context.Context, getenv func(string) string, logger *slog.Logger, migrate func(context.Context, string, string, string) error) error {
+	projectID := strings.TrimSpace(getenv("CORE_PROJECT_ID"))
+	if projectID == "" {
+		projectID = strings.TrimSpace(getenv("GOOGLE_CLOUD_PROJECT"))
+	}
+	instanceID := strings.TrimSpace(getenv("CORE_SPANNER_INSTANCE"))
+	databaseID := strings.TrimSpace(getenv("CORE_SPANNER_DATABASE"))
+	if projectID == "" || instanceID == "" || databaseID == "" {
+		return fmt.Errorf("missing required configuration: CORE_PROJECT_ID=%q CORE_SPANNER_INSTANCE=%q CORE_SPANNER_DATABASE=%q",
+			projectID, instanceID, databaseID)
+	}
+	if err := migrate(ctx, projectID, instanceID, databaseID); err != nil {
+		return fmt.Errorf("migrate schema: %w", err)
+	}
+	logger.Info("schema migration complete",
+		"project_id", projectID,
+		"spanner_instance", instanceID,
+		"spanner_database", databaseID,
+	)
+	return nil
 }
 
 func serve(ctx context.Context, ln net.Listener, logger *slog.Logger) error {
