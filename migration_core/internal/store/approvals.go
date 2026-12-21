@@ -143,6 +143,71 @@ func approvalDecideStmt(a *model.PendingApproval) spanner.Statement {
 	}
 }
 
+func approvalConsumeMutation(a *model.PendingApproval) *spanner.Mutation {
+	return spanner.Update(PendingApprovalsTable,
+		[]string{"MigrationId", "ApprovalId", "Status", "ConsumedAt"},
+		[]any{a.MigrationID, a.ApprovalID, a.Status, a.ConsumedAt},
+	)
+}
+
+func consumeApprovalForClaim(target *model.PendingApproval, requestRows []*model.PendingApproval, spec *ApprovalClaimSpec, expectedRequestID, expectedRequestHash string, now time.Time) (*model.PendingApproval, error) {
+	if target.Status == model.ApprovalStatusConsumed {
+		return nil, model.Conflict(
+			"APPROVAL_ALREADY_CONSUMED",
+			fmt.Sprintf("approval %s was already consumed", target.ApprovalID),
+			map[string]any{"approval_id": target.ApprovalID},
+		)
+	}
+	if target.Status == model.ApprovalStatusRejected {
+		return nil, model.ApprovalRejected(target)
+	}
+	if rej := newestRejected(requestRows); rej != nil {
+		return nil, model.ApprovalRejected(rej)
+	}
+	if target.RequestID != expectedRequestID || target.RequestHash != expectedRequestHash {
+		return nil, model.Conflict(
+			"APPROVAL_REQUEST_MISMATCH",
+			fmt.Sprintf("approval %s does not match this request's parameters", target.ApprovalID),
+			map[string]any{"approval_id": target.ApprovalID},
+		)
+	}
+	if st := target.EffectiveStatus(now); st != model.ApprovalStatusApproved {
+		return nil, model.PreconditionFailed(
+			"APPROVAL_NOT_APPROVED",
+			fmt.Sprintf("approval %s is %s, not APPROVED", target.ApprovalID, st),
+			map[string]any{"approval_id": target.ApprovalID, "status": st},
+		)
+	}
+	if spec.RequireTwoPerson {
+		if err := checkTwoPerson(target.InitiatedBy, target.ApprovedBy); err != nil {
+			return nil, err
+		}
+	}
+	cp := *target
+	cp.Status = model.ApprovalStatusConsumed
+	cp.ConsumedAt = now
+	return &cp, nil
+}
+
+func loadApprovalForClaimTx(ctx context.Context, tx spannerQueryTx, migrationID, approvalID string) (*model.PendingApproval, []*model.PendingApproval, error) {
+	rows, err := queryApprovals(ctx, tx, spanner.Statement{
+		SQL:    `SELECT ` + pendingApprovalSelectSQL + ` FROM PendingApprovals WHERE MigrationId = @m AND ApprovalId = @a`,
+		Params: map[string]any{"m": migrationID, "a": approvalID},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil, model.NotFound(fmt.Sprintf("approval %q not found", approvalID))
+	}
+	target := rows[0]
+	reqRows, err := queryApprovals(ctx, tx, approvalsByRequestIDStmt(migrationID, target.RequestID))
+	if err != nil {
+		return nil, nil, err
+	}
+	return target, reqRows, nil
+}
+
 func queryApprovals(ctx context.Context, tx spannerQueryTx, stmt spanner.Statement) ([]*model.PendingApproval, error) {
 	iter := tx.Query(ctx, stmt)
 	defer iter.Stop()

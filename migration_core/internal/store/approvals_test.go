@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -286,6 +287,241 @@ func TestSpannerStoreApprovalsContractOmni(t *testing.T) {
 			return err
 		}); spanner.ErrCode(err) != codes.PermissionDenied {
 			t.Errorf("approver UPDATE(RequestHash) code = %v (err=%v), want PermissionDenied", spanner.ErrCode(err), err)
+		}
+	})
+
+	t.Run("TransactionalConsumeTOCTOUExpiryTwoPersonAndDoubleConsume", func(t *testing.T) {
+		ctx := t.Context()
+		st := newTestSpannerStore(t, projectID, instanceID, "mc_apr_claim")
+		seed(t, st, "mig-consume")
+
+		if _, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-consume", RequestID: "req-empty-apr", Type: "approve_plan", RequestHash: "h",
+			Step: "lock", StepDeadline: t0.Add(2 * time.Minute), Now: t0,
+			Approval: &ApprovalClaimSpec{},
+		}); appErrCode(err) != "MISSING_APPROVAL_ID" {
+			t.Fatalf("empty approval_id code = %q, want MISSING_APPROVAL_ID", appErrCode(err))
+		}
+		if _, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-consume", RequestID: "req-missing-apr", Type: "approve_plan", RequestHash: "h",
+			Step: "lock", StepDeadline: t0.Add(2 * time.Minute), Now: t0,
+			Approval: &ApprovalClaimSpec{ApprovalID: "apr-missing"},
+		}); appErrCode(err) != "NOT_FOUND" {
+			t.Fatalf("missing approval code = %q, want NOT_FOUND", appErrCode(err))
+		}
+
+		// PENDING cannot be consumed and leaves state unchanged.
+		if _, err := st.GetOrCreatePendingApproval(ctx, newPendingApproval("mig-consume", "apr-pend", "tok-pend", "req-pend", "h-pend", exp), t0); err != nil {
+			t.Fatalf("mint pend: %v", err)
+		}
+		if _, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-consume", RequestID: "req-pend", Type: "approve_plan", RequestHash: "h-pend",
+			Step: "lock", StepDeadline: t0.Add(2 * time.Minute), Now: t0.Add(time.Minute),
+			Approval: &ApprovalClaimSpec{ApprovalID: "apr-pend"},
+		}); appErrCode(err) != "APPROVAL_NOT_APPROVED" {
+			t.Fatalf("pending consume code = %q, want APPROVAL_NOT_APPROVED", appErrCode(err))
+		}
+
+		// REJECTED row cannot be consumed.
+		if _, err := st.GetOrCreatePendingApproval(ctx, newPendingApproval("mig-consume", "apr-r", "tok-r", "req-r", "h-r", exp), t0); err != nil {
+			t.Fatalf("mint rej: %v", err)
+		}
+		if _, err := st.DecideApproval(ctx, "tok-r", model.ApprovalDecisionReject, "bob@example.com", "no", true, t0.Add(time.Minute)); err != nil {
+			t.Fatalf("reject: %v", err)
+		}
+		if _, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-consume", RequestID: "req-r", Type: "approve_plan", RequestHash: "h-r",
+			Step: "lock", StepDeadline: t0.Add(3 * time.Minute), Now: t0.Add(2 * time.Minute),
+			Approval: &ApprovalClaimSpec{ApprovalID: "apr-r"},
+		}); appErrCode(err) != "APPROVAL_REJECTED" {
+			t.Fatalf("rejected consume code = %q, want APPROVAL_REJECTED", appErrCode(err))
+		}
+
+		// A rejected sibling hash for the same request_id blocks consuming an APPROVED row.
+		if _, err := st.GetOrCreatePendingApproval(ctx, newPendingApproval("mig-consume", "apr-sib-a", "tok-sib-a", "req-sib", "h-sib-1", exp), t0); err != nil {
+			t.Fatalf("mint sib-a: %v", err)
+		}
+		if _, err := st.GetOrCreatePendingApproval(ctx, newPendingApproval("mig-consume", "apr-sib-b", "tok-sib-b", "req-sib", "h-sib-2", exp), t0); err != nil {
+			t.Fatalf("mint sib-b: %v", err)
+		}
+		if _, err := st.DecideApproval(ctx, "tok-sib-a", model.ApprovalDecisionApprove, "bob@example.com", "ok", true, t0.Add(time.Minute)); err != nil {
+			t.Fatalf("approve sib-a: %v", err)
+		}
+		if _, err := st.DecideApproval(ctx, "tok-sib-b", model.ApprovalDecisionReject, "bob@example.com", "nope", true, t0.Add(time.Minute)); err != nil {
+			t.Fatalf("reject sib-b: %v", err)
+		}
+		if _, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-consume", RequestID: "req-sib", Type: "approve_plan", RequestHash: "h-sib-1",
+			Step: "lock", StepDeadline: t0.Add(3 * time.Minute), Now: t0.Add(2 * time.Minute),
+			Approval: &ApprovalClaimSpec{ApprovalID: "apr-sib-a"},
+		}); appErrCode(err) != "APPROVAL_REJECTED" {
+			t.Fatalf("rejected sibling consume code = %q, want APPROVAL_REJECTED", appErrCode(err))
+		}
+
+		// Self-approved row tests TOCTOU hash mismatch, expiry, and 2-person enforcement at consume time.
+		if _, err := st.GetOrCreatePendingApproval(ctx, newPendingApproval("mig-consume", "apr-ok", "tok-ok", "req-ok", "h-good", exp), t0); err != nil {
+			t.Fatalf("mint ok: %v", err)
+		}
+		decided, err := st.DecideApproval(ctx, "tok-ok", model.ApprovalDecisionApprove, "alice@example.com", "self", false, t0.Add(time.Minute))
+		if err != nil {
+			t.Fatalf("self-approve: %v", err)
+		}
+		if _, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-consume", RequestID: "req-ok", Type: "approve_plan", RequestHash: "h-TAMPERED",
+			Step: "lock", StepDeadline: t0.Add(3 * time.Minute), Now: t0.Add(2 * time.Minute),
+			Approval: &ApprovalClaimSpec{ApprovalID: "apr-ok"},
+		}); appErrCode(err) != "APPROVAL_REQUEST_MISMATCH" {
+			t.Fatalf("hash mismatch code = %q, want APPROVAL_REQUEST_MISMATCH", appErrCode(err))
+		}
+		if _, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-consume", RequestID: "req-ok", Type: "approve_plan", RequestHash: "h-good",
+			Step: "lock", StepDeadline: decided.ExpiresAt.Add(time.Minute), Now: decided.ExpiresAt,
+			Approval: &ApprovalClaimSpec{ApprovalID: "apr-ok"},
+		}); appErrCode(err) != "APPROVAL_NOT_APPROVED" {
+			t.Fatalf("expired consume code = %q, want APPROVAL_NOT_APPROVED", appErrCode(err))
+		}
+		if _, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-consume", RequestID: "req-ok", Type: "approve_plan", RequestHash: "h-good",
+			Step: "lock", StepDeadline: t0.Add(3 * time.Minute), Now: t0.Add(2 * time.Minute),
+			Approval: &ApprovalClaimSpec{ApprovalID: "apr-ok", RequireTwoPerson: true},
+		}); appErrCode(err) != "TWO_PERSON_APPROVAL_REQUIRED" {
+			t.Fatalf("2-person consume code = %q, want TWO_PERSON_APPROVAL_REQUIRED", appErrCode(err))
+		}
+
+		// Verify none of the refusals mutated Migration or consumed apr-ok.
+		beforeOK, verBefore, err := st.Get(ctx, "mig-consume")
+		if err != nil || verBefore != 1 || beforeOK.ActiveOperation != nil {
+			t.Fatalf("refusals mutated state: m=%+v ver=%d err=%v", beforeOK, verBefore, err)
+		}
+
+		// Happy path consume + persisted CONSUMED/ConsumedAt check + idempotent replay + double-consume refusal.
+		consumeTime := t0.Add(2 * time.Minute)
+		res, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-consume", RequestID: "req-ok", Type: "approve_plan", RequestHash: "h-good",
+			Step: "lock", StepDeadline: t0.Add(5 * time.Minute), Now: consumeTime,
+			Approval: &ApprovalClaimSpec{ApprovalID: "apr-ok"},
+		})
+		if err != nil || res.Status != ClaimClaimed {
+			t.Fatalf("happy ClaimOperation = (%+v, %v)", res, err)
+		}
+		gotApr, err := st.GetApprovalByToken(ctx, "tok-ok")
+		if err != nil || gotApr.Status != model.ApprovalStatusConsumed || !gotApr.ConsumedAt.Equal(consumeTime) {
+			t.Fatalf("GetApprovalByToken after consume = (%+v, %v), want CONSUMED at %v", gotApr, err, consumeTime)
+		}
+		replay, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-consume", RequestID: "req-ok", Type: "approve_plan", RequestHash: "h-good",
+			Step: "lock", StepDeadline: t0.Add(5 * time.Minute), Now: t0.Add(3 * time.Minute),
+			Approval: &ApprovalClaimSpec{ApprovalID: "apr-ok"},
+		})
+		if err != nil || replay.Status != ClaimReplayInProgress || replay.OperationRec.OperationID != res.OperationRec.OperationID {
+			t.Fatalf("replay = (%+v, %v), want ClaimReplayInProgress", replay, err)
+		}
+
+		// Release lease and verify a new request_id cannot double-consume apr-ok.
+		loaded, ver, err := st.Get(ctx, "mig-consume")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		loaded.ActiveOperation = nil
+		if _, err := st.FinishOperation(ctx, loaded, ver, model.OperationRecord{
+			OperationID: res.OperationRec.OperationID, Status: opStatusSucceeded, Summary: "locked", UpdatedAt: t0.Add(3 * time.Minute),
+		}); err != nil {
+			t.Fatalf("FinishOperation: %v", err)
+		}
+		if _, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-consume", RequestID: "req-second", Type: "approve_plan", RequestHash: "h-good",
+			Step: "lock", StepDeadline: t0.Add(6 * time.Minute), Now: t0.Add(3 * time.Minute),
+			Approval: &ApprovalClaimSpec{ApprovalID: "apr-ok"},
+		}); appErrCode(err) != "APPROVAL_ALREADY_CONSUMED" {
+			t.Fatalf("double-consume code = %q, want APPROVAL_ALREADY_CONSUMED", appErrCode(err))
+		}
+	})
+
+	t.Run("ApprovalRefusalStillCommitsExpiredLeaseReclamation", func(t *testing.T) {
+		ctx := t.Context()
+		st := newTestSpannerStore(t, projectID, instanceID, "mc_apr_recl")
+		seed(t, st, "mig-apr-recl")
+
+		if _, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-apr-recl", RequestID: "req-exp", Type: "start_capture", RequestHash: "h-exp",
+			Step: "deploy", StepDeadline: t0.Add(5 * time.Minute), Now: t0,
+		}); err != nil {
+			t.Fatalf("initial claim: %v", err)
+		}
+		if _, err := st.GetOrCreatePendingApproval(ctx, newPendingApproval("mig-apr-recl", "apr-unapp", "tok-unapp", "req-new", "h-new", exp), t0); err != nil {
+			t.Fatalf("mint: %v", err)
+		}
+
+		afterExp := t0.Add(6 * time.Minute)
+		if _, err := st.ClaimOperation(ctx, ClaimSpec{
+			MigrationID: "mig-apr-recl", RequestID: "req-new", Type: "approve_plan", RequestHash: "h-new",
+			Step: "lock", StepDeadline: afterExp.Add(5 * time.Minute), Now: afterExp,
+			Approval: &ApprovalClaimSpec{ApprovalID: "apr-unapp"},
+		}); appErrCode(err) != "APPROVAL_NOT_APPROVED" {
+			t.Fatalf("code = %q, want APPROVAL_NOT_APPROVED", appErrCode(err))
+		}
+		loaded, _, err := st.Get(ctx, "mig-apr-recl")
+		if err != nil || loaded.ActiveOperation != nil || len(loaded.OperationHistory) != 1 || loaded.OperationHistory[0].Status != opStatusFailed {
+			t.Fatalf("expected expired lease reclaimed despite approval refusal: m=%+v err=%v", loaded, err)
+		}
+	})
+
+	t.Run("ConcurrentClaimConsumesExactlyOnce", func(t *testing.T) {
+		ctx := t.Context()
+		st := newTestSpannerStore(t, projectID, instanceID, "mc_apr_race")
+		seed(t, st, "mig-race")
+
+		if _, err := st.GetOrCreatePendingApproval(ctx, newPendingApproval("mig-race", "apr-race", "tok-race", "req-race", "h-race", exp), t0); err != nil {
+			t.Fatalf("mint race: %v", err)
+		}
+		if _, err := st.DecideApproval(ctx, "tok-race", model.ApprovalDecisionApprove, "bob@example.com", "lgtm", true, t0.Add(time.Minute)); err != nil {
+			t.Fatalf("approve race: %v", err)
+		}
+
+		const workers = 4
+		var (
+			wg           sync.WaitGroup
+			start        = make(chan struct{})
+			claimedCount atomic.Int32
+			replayCount  atomic.Int32
+			errs         = make(chan error, workers)
+		)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				res, err := st.ClaimOperation(ctx, ClaimSpec{
+					MigrationID: "mig-race", RequestID: "req-race", Type: "approve_plan", RequestHash: "h-race",
+					Step: "lock", StepDeadline: t0.Add(5 * time.Minute), Now: t0.Add(2 * time.Minute),
+					Approval: &ApprovalClaimSpec{ApprovalID: "apr-race", RequireTwoPerson: true},
+				})
+				if err != nil {
+					errs <- err
+					return
+				}
+				switch res.Status {
+				case ClaimClaimed:
+					claimedCount.Add(1)
+				case ClaimReplayInProgress:
+					replayCount.Add(1)
+				default:
+					errs <- model.Conflict("UNEXPECTED_STATUS", "unexpected claim status", nil)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent claim error: %v", err)
+		}
+		if claimedCount.Load() != 1 || replayCount.Load() != workers-1 {
+			t.Fatalf("claimed=%d replay=%d, want 1 and %d", claimedCount.Load(), replayCount.Load(), workers-1)
+		}
+		got, err := st.GetApprovalByToken(ctx, "tok-race")
+		if err != nil || got.Status != model.ApprovalStatusConsumed {
+			t.Fatalf("final approval = (%+v, %v), want CONSUMED", got, err)
 		}
 	})
 }
