@@ -81,12 +81,23 @@ func (s *SpannerStore) Close() {
 	}
 }
 
-// Get loads one migration and its current optimistic-locking version.
+// Get loads one migration, its OperationHistory, and its current optimistic-locking version.
 func (s *SpannerStore) Get(ctx context.Context, migrationID string) (*model.Migration, int64, error) {
 	if strings.TrimSpace(migrationID) == "" {
 		return nil, 0, model.NotFound("migration not found")
 	}
-	return readMigrationTx(ctx, s.client.Single(), migrationID)
+	ro := s.client.ReadOnlyTransaction()
+	defer ro.Close()
+	m, ver, err := readMigrationTx(ctx, ro, migrationID)
+	if err != nil {
+		return nil, 0, err
+	}
+	ops, err := readOperationsTx(ctx, ro, migrationID)
+	if err != nil {
+		return nil, 0, err
+	}
+	m.OperationHistory = ops
+	return m, ver, nil
 }
 
 // Create inserts a new migration at version 1, enforcing unique MigrationID and ActiveSourceTargetKey.
