@@ -1,0 +1,124 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: migration-core
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'migration_core/**'
+      - '.github/workflows/migration-core.yaml'
+      - '.github/codecov.yml'
+  pull_request:
+    paths:
+      - 'migration_core/**'
+      - '.github/workflows/migration-core.yaml'
+      - '.github/codecov.yml'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: migration_core
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: migration_core/go.sum
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@9fae48acfc02a90574d7c304a1758ef9895495fa # v7
+        with:
+          version: v2.16.0
+          working-directory: migration_core
+
+      - name: Run unit tests (-race)
+        run: go test -race -count=1 ./...
+
+  omni-integration-tests:
+    runs-on: self-hosted
+    timeout-minutes: 15
+    services:
+      spanner_omni:
+        image: us-docker.pkg.dev/spanner-omni/images/spanner-omni:2026.r1-beta
+        command: start-single-server
+        options: --tmpfs /spanner
+        ports:
+          - 9010:15000
+          - 9020:15026
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: migration_core/go.sum
+
+      - name: Wait for Spanner Omni
+        shell: bash
+        run: |
+          for i in $(seq 1 60); do
+            if (echo > /dev/tcp/127.0.0.1/9010) 2>/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Spanner Omni did not become ready on localhost:9010" >&2
+          exit 1
+
+      - name: Run tests with Spanner Omni (-race, coverage >= 80%, no skips)
+        shell: bash
+        env:
+          SPANNER_EMULATOR_HOST: localhost:9010
+          CORE_SPANNER_TEST_PROJECT: default
+          CORE_SPANNER_TEST_INSTANCE: default
+          CORE_REQUIRE_SPANNER_TESTS: "1"
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP:-/tmp}/omni-test.json"
+          if ! go test -race -count=1 -covermode=atomic -coverprofile=coverage.out -json ./... > "$out"; then
+            grep -E '"Action":"(fail|output|build-output)"' "$out" || true
+            exit 1
+          fi
+          # Note: this also catches any package with no _test.go (go test emits a package-level skip).
+          if grep -q '"Action":"skip"' "$out"; then
+            echo "ERROR: skipped tests are not allowed in omni-integration-tests:" >&2
+            grep '"Action":"skip"' "$out" >&2
+            exit 1
+          fi
+          go tool cover -func=coverage.out
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')
+          echo "Total coverage: ${total}%"
+          awk -v cov="$total" 'BEGIN { exit !(cov + 0 >= 80.0) }' || {
+            echo "ERROR: coverage ${total}% is below the 80% threshold" >&2
+            exit 1
+          }
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          version: v0.6.0
+          flags: migration-core
+          files: migration_core/coverage.out

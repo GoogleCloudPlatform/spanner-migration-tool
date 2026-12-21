@@ -7,9 +7,27 @@ coverage:
       default:
         target: 32%
         threshold: 5%
+        paths:
+          - "!migration_core/**"
+      migration-core:
+        target: 80%
+        flags:
+          - migration-core
     patch:
       default:
         informational: true
+        paths:
+          - "!migration_core/**"
+      migration-core:
+        target: 80%
+        flags:
+          - migration-core
+
+flags:
+  migration-core:
+    paths:
+      - migration_core/
+    carryforward: true
       
 component_management:
   individual_components:
@@ -27,6 +45,7 @@ component_management:
         - "!webv2/**"
         - "!ui/**"
         - "!cmd/**"
+        - "!migration_core/**"
       statuses: # each component has its own status and corresponding configuration
         - type: project
           informational: true
