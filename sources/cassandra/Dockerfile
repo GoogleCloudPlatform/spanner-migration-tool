@@ -4,8 +4,8 @@ FROM google-go.pkg.dev/golang:1.26.12 AS go-builder
 # Disable cgo to remove gcc dependency
 ENV CGO_ENABLED=0
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends git && \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -19,10 +19,10 @@ WORKDIR /app/zdm-proxy/proxy
 RUN go build -o zdm-proxy
 
 # --- Java Builder Stage ---
-FROM gcr.io/google.com/cloudsdktool/google-cloud-cli:slim AS java-builder
+FROM gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.1-slim AS java-builder
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends git maven default-jdk-headless && \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git maven default-jdk-headless && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -37,12 +37,12 @@ WORKDIR /app/java-spanner-cassandra
 RUN mvn clean install -DskipTests
 
 # --- Final Image ---
-FROM gcr.io/google.com/cloudsdktool/google-cloud-cli:slim
+FROM gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.1-slim
 
 # Install bash, ca-certificates, curl, jq, openssl, gettext-base (for envsubst), and Java JRE
-RUN apt-get update && \
-    apt-get upgrade -y && \
-    apt-get install -y --no-install-recommends \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       bash \
       ca-certificates \
       curl \
