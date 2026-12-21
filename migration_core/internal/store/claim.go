@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -57,6 +58,13 @@ type ClaimResult struct {
 	OperationRec *model.OperationRecord
 }
 
+// ApprovalClaimSpec binds ClaimOperation to atomically consume one APPROVED PendingApproval
+// in the same transaction that acquires the operation lease.
+type ApprovalClaimSpec struct {
+	ApprovalID       string
+	RequireTwoPerson bool
+}
+
 // ClaimSpec describes a mutating operation claiming an exclusive lease on a migration.
 type ClaimSpec struct {
 	MigrationID  string
@@ -67,6 +75,8 @@ type ClaimSpec struct {
 	StepDeadline time.Time
 	Summary      string
 	Now          time.Time
+	// Approval optionally consumes a single-use APPROVED PendingApproval atomically with the lease claim.
+	Approval *ApprovalClaimSpec
 	// Precheck runs against the freshly loaded migration (after any expired-lease reclamation)
 	// before acquiring the lease. It must be pure, read-only, and safe to repeat across Spanner
 	// transaction retries.
@@ -154,23 +164,29 @@ func validateClaimSpec(spec ClaimSpec) error {
 	if !spec.StepDeadline.After(spec.Now) {
 		return model.BadRequest("INVALID_STEP_DEADLINE", "step_deadline must be in the future", nil)
 	}
+	if spec.Approval != nil && strings.TrimSpace(spec.Approval.ApprovalID) == "" {
+		return model.BadRequest("MISSING_APPROVAL_ID", "approval_id is required when Approval is set", nil)
+	}
 	return nil
 }
 
 type claimPlan struct {
-	result       ClaimResult
-	reclaimedOp  *model.OperationRecord
-	newOp        *model.OperationRecord
-	mutated      bool
-	refusalError error
+	result           ClaimResult
+	reclaimedOp      *model.OperationRecord
+	newOp            *model.OperationRecord
+	consumedApproval *model.PendingApproval
+	mutated          bool
+	refusalError     error
 }
+
+type approvalLoader func() (*model.PendingApproval, []*model.PendingApproval, error)
 
 // applyClaim executes the pure claim state machine:
 // 1) expired-deadline reclamation (signaled by expiredOp != nil; committed even when a later
-// conflict or Precheck refuses the incoming claim),
+// conflict, Precheck, or approval check refuses the incoming claim),
 // 2) (MigrationId, RequestId) replay/conflict check, 3) active-lease check, 4) Precheck,
-// 5) lease acquisition.
-func applyClaim(m *model.Migration, ver int64, expiredOp, existingByReq *model.OperationRecord, spec ClaimSpec, newOpID string) (claimPlan, error) {
+// 5) optional single-use approval verification and consumption, 6) lease acquisition.
+func applyClaim(m *model.Migration, ver int64, expiredOp, existingByReq *model.OperationRecord, spec ClaimSpec, newOpID string, loadApproval approvalLoader) (claimPlan, error) {
 	var plan claimPlan
 	if expiredOp != nil {
 		rec, err := reclaimExpiredLease(m, expiredOp, spec.Now)
@@ -221,6 +237,24 @@ func applyClaim(m *model.Migration, ver int64, expiredOp, existingByReq *model.O
 		}
 	}
 
+	var consumed *model.PendingApproval
+	if spec.Approval != nil {
+		target, reqRows, err := loadApproval()
+		if err != nil {
+			var ae *model.AppError
+			if errors.As(err, &ae) {
+				plan.refusalError = ae
+				return plan, nil
+			}
+			return claimPlan{}, err
+		}
+		consumed, err = consumeApprovalForClaim(target, reqRows, spec.Approval, spec.RequestID, spec.RequestHash, spec.Now)
+		if err != nil {
+			plan.refusalError = err
+			return plan, nil
+		}
+	}
+
 	m.ActiveOperation = &model.ActiveOperation{
 		OperationID:  newOpID,
 		Type:         spec.Type,
@@ -245,6 +279,7 @@ func applyClaim(m *model.Migration, ver int64, expiredOp, existingByReq *model.O
 	m.UpdatedAt = spec.Now
 
 	plan.newOp = &opRec
+	plan.consumedApproval = consumed
 	plan.mutated = true
 	plan.result = ClaimResult{
 		Status:       ClaimClaimed,
@@ -256,8 +291,9 @@ func applyClaim(m *model.Migration, ver int64, expiredOp, existingByReq *model.O
 }
 
 // ClaimOperation atomically reclaims expired leases, checks (MigrationId, RequestId) idempotency
-// via point index lookup, runs Precheck, acquires the lease with a minted OperationID, and writes
-// only the affected Migration and Operations rows inside one Spanner transaction.
+// via point index lookup, runs Precheck, optionally consumes one APPROVED PendingApproval,
+// acquires the lease with a minted OperationID, and writes only the affected Migration,
+// Operations, and PendingApprovals rows inside one Spanner transaction.
 func (s *SpannerStore) ClaimOperation(ctx context.Context, spec ClaimSpec) (ClaimResult, error) {
 	if err := validateClaimSpec(spec); err != nil {
 		return ClaimResult{}, err
@@ -287,7 +323,10 @@ func (s *SpannerStore) ClaimOperation(ctx context.Context, spec ClaimSpec) (Clai
 			return err
 		}
 
-		plan, err := applyClaim(m, ver, expiredOp, existingByReq, spec, newOpID)
+		loadApr := func() (*model.PendingApproval, []*model.PendingApproval, error) {
+			return loadApprovalForClaimTx(ctx, txn, spec.MigrationID, spec.Approval.ApprovalID)
+		}
+		plan, err := applyClaim(m, ver, expiredOp, existingByReq, spec, newOpID, loadApr)
 		if err != nil {
 			return err
 		}
@@ -303,15 +342,18 @@ func (s *SpannerStore) ClaimOperation(ctx context.Context, spec ClaimSpec) (Clai
 		if err := writeMigrationTx(ctx, txn, m, nextVer); err != nil {
 			return err
 		}
-		var opMuts []*spanner.Mutation
+		var muts []*spanner.Mutation
 		if plan.reclaimedOp != nil {
-			opMuts = append(opMuts, operationUpdateMutation(spec.MigrationID, *plan.reclaimedOp))
+			muts = append(muts, operationUpdateMutation(spec.MigrationID, *plan.reclaimedOp))
 		}
 		if plan.newOp != nil {
-			opMuts = append(opMuts, operationInsertMutation(spec.MigrationID, *plan.newOp))
+			muts = append(muts, operationInsertMutation(spec.MigrationID, *plan.newOp))
 		}
-		if len(opMuts) > 0 {
-			if err := txn.BufferWrite(opMuts); err != nil {
+		if plan.consumedApproval != nil {
+			muts = append(muts, approvalConsumeMutation(plan.consumedApproval))
+		}
+		if len(muts) > 0 {
+			if err := txn.BufferWrite(muts); err != nil {
 				return err
 			}
 		}
