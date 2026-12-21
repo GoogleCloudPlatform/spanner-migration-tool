@@ -31,6 +31,7 @@ func TestAppErrorConstructors(t *testing.T) {
 		{"BadRequest", BadRequest("BAD", "bad input", map[string]string{"f": "x"}), http.StatusBadRequest, "BAD"},
 		{"NotFound", NotFound("missing"), http.StatusNotFound, "NOT_FOUND"},
 		{"Conflict", Conflict("CONF", "conflict", nil), http.StatusConflict, "CONF"},
+		{"PreconditionFailed", PreconditionFailed("PRE", "not ready", nil), http.StatusPreconditionFailed, "PRE"},
 	}
 
 	for _, tc := range tests {
