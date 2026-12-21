@@ -19,10 +19,10 @@ WORKDIR /app/zdm-proxy/proxy
 RUN go build -o zdm-proxy
 
 # --- Java Builder Stage ---
-FROM marketplace.gcr.io/google/debian12:latest AS java-builder
+FROM gcr.io/google.com/cloudsdktool/google-cloud-cli:slim AS java-builder
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends git maven openjdk-17-jdk-headless && \
+    apt-get install -y --no-install-recommends git maven default-jdk-headless && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -37,9 +37,9 @@ WORKDIR /app/java-spanner-cassandra
 RUN mvn clean install -DskipTests
 
 # --- Final Image ---
-FROM marketplace.gcr.io/google/debian12:latest
+FROM gcr.io/google.com/cloudsdktool/google-cloud-cli:slim
 
-# Install bash, ca-certificates, curl, jq, openssl, gettext-base (for envsubst), and Java 17 JRE
+# Install bash, ca-certificates, curl, jq, openssl, gettext-base (for envsubst), and Java JRE
 RUN apt-get update && \
     apt-get upgrade -y && \
     apt-get install -y --no-install-recommends \
@@ -49,7 +49,7 @@ RUN apt-get update && \
       jq \
       openssl \
       gettext-base \
-      openjdk-17-jre-headless && \
+      default-jre-headless && \
     rm -rf /var/lib/apt/lists/*
 
 EXPOSE 9042 14002
