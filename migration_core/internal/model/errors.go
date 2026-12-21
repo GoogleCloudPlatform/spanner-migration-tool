@@ -37,6 +37,11 @@ func BadRequest(code, msg string, details any) *AppError {
 	return &AppError{HTTPStatus: http.StatusBadRequest, Code: code, Message: msg, Details: details}
 }
 
+// Forbidden constructs a 403 AppError.
+func Forbidden(code, msg string, details any) *AppError {
+	return &AppError{HTTPStatus: http.StatusForbidden, Code: code, Message: msg, Details: details}
+}
+
 // NotFound constructs a 404 AppError.
 func NotFound(msg string) *AppError {
 	return &AppError{HTTPStatus: http.StatusNotFound, Code: "NOT_FOUND", Message: msg}
@@ -45,6 +50,11 @@ func NotFound(msg string) *AppError {
 // Conflict constructs a 409 AppError.
 func Conflict(code, msg string, details any) *AppError {
 	return &AppError{HTTPStatus: http.StatusConflict, Code: code, Message: msg, Details: details}
+}
+
+// Gone constructs a 410 AppError.
+func Gone(code, msg string, details any) *AppError {
+	return &AppError{HTTPStatus: http.StatusGone, Code: code, Message: msg, Details: details}
 }
 
 // PreconditionFailed constructs a 412 AppError.
