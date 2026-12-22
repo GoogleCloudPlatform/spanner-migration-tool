@@ -44,6 +44,7 @@ export class DirectConnectionComponent implements OnInit {
   connectRequest: any = null
   getSchemaRequest: any = null
   isConfigSet: boolean = false
+  shardingSupportedEngines = ['mysql', 'oracle', 'sqlserver']
   shardedResponseList = [
     { value: false, displayName: 'No'},
     { value: true, displayName: 'Yes'},
@@ -98,6 +99,10 @@ export class DirectConnectionComponent implements OnInit {
     this.updateDialectAndDataCenterOptions(this.connectForm.value.dbEngine || '')
   }
 
+  isShardingSupported(dbEngine: string | null | undefined): boolean {
+    return this.shardingSupportedEngines.includes(dbEngine || '')
+  }
+
   updateDialectAndDataCenterOptions(dbEngine: string) {
     const dataCenterControl = this.connectForm.get('dataCenter')
     if (dbEngine === SourceDbNames.Cassandra) {
@@ -108,6 +113,9 @@ export class DirectConnectionComponent implements OnInit {
     } else {
       this.dialect = DialectList
       dataCenterControl?.clearValidators()
+    }
+    if (!this.isShardingSupported(dbEngine)) {
+      this.connectForm.get('isSharded')?.setValue(false)
     }
     dataCenterControl?.updateValueAndValidity()
   }
@@ -214,6 +222,6 @@ export class DirectConnectionComponent implements OnInit {
   }
 
   refreshDbSpecifcConnectionOptions() {
-    this.connectForm.value.isSharded = false
+    this.connectForm.get('isSharded')?.setValue(false)
   }
 }

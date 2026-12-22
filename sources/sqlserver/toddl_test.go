@@ -146,15 +146,24 @@ func TestToSpannerTypeInternal(t *testing.T) {
 		assert.Nil(t, issues, rv)
 	}
 
-	// Tests for datetime types: datetime, datetime2, smalldatetime emit Datetime warning; datetimeoffset does not.
+	// Tests for datetime types: datetime, datetime2, smalldatetime emit Datetime warning; datetimeoffset
+	// reports that its stored offset is not kept (#1489), in both dialects.
 	for _, dt := range []string{"datetime", "datetime2", "smalldatetime"} {
 		spTy, issues := toSpannerTypeInternal(constants.DIALECT_GOOGLESQL, schema.Type{Name: dt}, "", false)
 		assert.Equal(t, ddl.Type{Name: ddl.Timestamp}, spTy, dt)
 		assert.Equal(t, []internal.SchemaIssue{internal.Datetime}, issues, dt)
 	}
-	spTy, issues := toSpannerTypeInternal(constants.DIALECT_GOOGLESQL, schema.Type{Name: "datetimeoffset"}, "", false)
-	assert.Equal(t, ddl.Type{Name: ddl.Timestamp}, spTy)
-	assert.Nil(t, issues)
+	for _, dialect := range []string{constants.DIALECT_GOOGLESQL, constants.DIALECT_POSTGRESQL} {
+		spTy, issues := toSpannerTypeInternal(dialect, schema.Type{Name: "datetimeoffset", Mods: []int64{7}}, "", false)
+		assert.Equal(t, ddl.Type{Name: ddl.Timestamp}, spTy, dialect)
+		assert.Equal(t, []internal.SchemaIssue{internal.TimestampOffsetDropped}, issues, dialect)
+		// Mapped to STRING, the value keeps its offset as text.
+		spTy, issues = toSpannerTypeInternal(dialect, schema.Type{Name: "datetimeoffset", Mods: []int64{7}}, ddl.String, false)
+		assert.Equal(t, ddl.Type{Name: ddl.String, Len: ddl.MaxLength}, spTy, dialect)
+		assert.Equal(t, []internal.SchemaIssue{internal.Widened}, issues, dialect)
+	}
+	var spTy ddl.Type
+	var issues []internal.SchemaIssue
 
 	// Tests for numeric/decimal overflow warning
 	spTy, issues = toSpannerTypeInternal(constants.DIALECT_GOOGLESQL, schema.Type{Name: "numeric", Mods: []int64{38, 10}}, "", false)
@@ -673,14 +682,14 @@ func TestToSpannerDDL_SequenceNames(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.dialect, func(t *testing.T) {
-			intCol := []driver.Value{"id", "int", "NO", "(NEXT VALUE FOR order_seq)", nil, 10, 0, 0}
-			ms := columnMocks("dbo", "orders", [][]driver.Value{intCol, {"v", "int", "YES", nil, nil, 10, 0, 0}})
+			intCol := []driver.Value{"id", "int", "NO", "(NEXT VALUE FOR order_seq)", nil, 10, 0, 0, nil}
+			ms := columnMocks("dbo", "orders", [][]driver.Value{intCol, {"v", "int", "YES", nil, nil, 10, 0, 0, nil}})
 			ms = append(ms, sequenceMocks(
 				[][]driver.Value{{"sales", "order_seq"}, {"dbo", "order_seq"}, {"dbo", "items"}},
 				[][]driver.Value{{"orders"}, {"invoices"}, {"items"}, {"amounts"}})...)
-			ms = append(ms, columnMocks("sales", "invoices", [][]driver.Value{intCol, {"v", "int", "YES", nil, nil, 10, 0, 0}})...)
-			ms = append(ms, columnMocks("dbo", "items", [][]driver.Value{{"id", "int", "NO", "(NEXT VALUE FOR [dbo].[items])", nil, 10, 0, 0}, {"v", "int", "YES", nil, nil, 10, 0, 0}})...)
-			ms = append(ms, columnMocks("dbo", "amounts", [][]driver.Value{{"id", "decimal", "NO", "(NEXT VALUE FOR [dbo].[order_seq])", nil, 18, 0, 0}, {"v", "int", "YES", nil, nil, 10, 0, 0}})...)
+			ms = append(ms, columnMocks("sales", "invoices", [][]driver.Value{intCol, {"v", "int", "YES", nil, nil, 10, 0, 0, nil}})...)
+			ms = append(ms, columnMocks("dbo", "items", [][]driver.Value{{"id", "int", "NO", "(NEXT VALUE FOR [dbo].[items])", nil, 10, 0, 0, nil}, {"v", "int", "YES", nil, nil, 10, 0, 0, nil}})...)
+			ms = append(ms, columnMocks("dbo", "amounts", [][]driver.Value{{"id", "decimal", "NO", "(NEXT VALUE FOR [dbo].[order_seq])", nil, 18, 0, 0, nil}, {"v", "int", "YES", nil, nil, 10, 0, 0, nil}})...)
 			isi := InfoSchemaImpl{"testdb", mkMockDB(t, ms)}
 
 			conv := internal.MakeConv()

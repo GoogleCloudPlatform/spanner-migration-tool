@@ -14,6 +14,9 @@ import { MatInputModule } from '@angular/material/input'
 import { BrowserAnimationsModule } from '@angular/platform-browser/animations'
 import { SnackbarService } from 'src/app/services/snackbar/snackbar.service'
 import { MatSnackBarModule } from '@angular/material/snack-bar'
+import { MatIconModule } from '@angular/material/icon'
+import { MatTooltipModule } from '@angular/material/tooltip'
+import { MatChipsModule } from '@angular/material/chips'
 import { MatDialog } from '@angular/material/dialog'
 import { DataService } from 'src/app/services/data/data.service'
 import { FetchService } from 'src/app/services/fetch/fetch.service'
@@ -37,7 +40,10 @@ describe('DirectConnectionComponent', () => {
         MatFormFieldModule,
         MatInputModule,
         BrowserAnimationsModule,
-        MatSnackBarModule],
+        MatSnackBarModule,
+        MatIconModule,
+        MatTooltipModule,
+        MatChipsModule],
     providers: [
         SnackbarService,
         { provide: MatDialog, useValue: {} },
@@ -203,5 +209,30 @@ describe('DirectConnectionComponent', () => {
     expect(component.connectForm.get('password')?.value).toEqual('my-secret-password')
     localStorage.clear()
     dataService.resetStore()
+  })
+
+  it('should show sharded migration option for mysql, oracle, and sqlserver and hide for postgres and cassandra', () => {
+    for (const engine of ['mysql', 'oracle', 'sqlserver']) {
+      component.connectForm.get('dbEngine')?.setValue(engine)
+      fixture.detectChanges()
+      expect(component.isShardingSupported(engine)).toBe(true)
+      expect(fixture.debugElement.query(By.css('.shardingConfig'))).not.toBeNull()
+    }
+
+    for (const engine of ['postgres', 'cassandra']) {
+      component.connectForm.get('isSharded')?.setValue(true)
+      component.connectForm.get('dbEngine')?.setValue(engine)
+      fixture.detectChanges()
+      expect(component.isShardingSupported(engine)).toBe(false)
+      expect(component.connectForm.get('isSharded')?.value).toBe(false)
+      expect(fixture.debugElement.query(By.css('.shardingConfig'))).toBeNull()
+    }
+  })
+
+  it('should reset isSharded form control on refreshDbSpecifcConnectionOptions', () => {
+    component.connectForm.get('dbEngine')?.setValue('oracle')
+    component.connectForm.get('isSharded')?.setValue(true)
+    component.refreshDbSpecifcConnectionOptions()
+    expect(component.connectForm.get('isSharded')?.value).toBe(false)
   })
 })

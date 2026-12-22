@@ -190,9 +190,13 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 	for i := range placeholders {
 		placeholders[i] = "?"
 	}
-	q := fmt.Sprintf(`SELECT c.table_name, c.column_name, c.data_type, c.column_type, c.is_nullable, c.column_default, c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.generation_expression, c.extra
-              FROM information_schema.COLUMNS c
-              where table_schema = ? and table_name IN (%s) ORDER BY c.table_name, c.ordinal_position;`, strings.Join(placeholders, ","))
+	// explicit_collation is the collation of a column whose collation differs
+	// from the database default (declared on the column, or inherited from a
+	// table default that differs from the database default), and NULL otherwise.
+	q := fmt.Sprintf(`SELECT c.table_name, c.column_name, c.data_type, c.column_type, c.is_nullable, c.column_default, c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.generation_expression, c.extra,
+              CASE WHEN c.collation_name <> s.default_collation_name THEN c.collation_name END AS explicit_collation
+              FROM information_schema.COLUMNS c LEFT JOIN information_schema.SCHEMATA s ON s.schema_name = c.table_schema
+              where c.table_schema = ? and c.table_name IN (%s) ORDER BY c.table_name, c.ordinal_position;`, strings.Join(placeholders, ","))
 
 	args := make([]interface{}, len(tables)+1)
 	args[0] = isi.DbName
@@ -210,17 +214,18 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 	colIds := make(map[string][]string)
 
 	var tableName, colName, dataType, isNullable, columnType string
-	var colDefault, colExtra, colGeneratedExpression sql.NullString
+	var colDefault, colExtra, colGeneratedExpression, explicitCollation sql.NullString
 	var charMaxLen, numericPrecision, numericScale sql.NullInt64
 
 	for cols.Next() {
-		err := cols.Scan(&tableName, &colName, &dataType, &columnType, &isNullable, &colDefault, &charMaxLen, &numericPrecision, &numericScale, &colGeneratedExpression, &colExtra)
+		err := cols.Scan(&tableName, &colName, &dataType, &columnType, &isNullable, &colDefault, &charMaxLen, &numericPrecision, &numericScale, &colGeneratedExpression, &colExtra, &explicitCollation)
 		if err != nil {
 			conv.Unexpected(fmt.Sprintf("Can't scan: %v", err))
 			continue
 		}
 		colId := internal.GenerateColumnId()
 		c := buildColumn(conv, colId, colName, dataType, columnType, isNullable, colDefault, colExtra, colGeneratedExpression, charMaxLen, numericPrecision, numericScale)
+		c.Collation = nonBinaryCollation(explicitCollation)
 
 		if _, ok := colDefs[tableName]; !ok {
 			colDefs[tableName] = make(map[string]schema.Column)
@@ -228,6 +233,7 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 		colDefs[tableName][colId] = c
 		colIds[tableName] = append(colIds[tableName], colId)
 	}
+	isi.addAutoIncrementOptions(conv, colDefs)
 
 	result := make(map[string]common.TableColumns)
 	for _, t := range tables {
@@ -237,6 +243,77 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 		}
 	}
 	return result, nil
+}
+
+// autoIncrementOptionRegex matches the AUTO_INCREMENT table option on the last
+// line of SHOW CREATE TABLE, which holds the table options.
+var autoIncrementOptionRegex = regexp.MustCompile(`(?m)^\).*\bAUTO_INCREMENT=(\d+)`)
+
+// addAutoIncrementOptions records the increment of each AUTO_INCREMENT column
+// and, for an empty table, its next value, which Spanner identity columns don't
+// keep. MySQL keeps no start value: the AUTO_INCREMENT table option is the value
+// the next row gets and moves with every insert, so it only reflects a setting
+// (such as AUTO_INCREMENT=1000) while the table is empty. The increment is the
+// server's auto_increment_increment, which applies to every table.
+func (isi InfoSchemaImpl) addAutoIncrementOptions(conv *internal.Conv, colDefs map[string]map[string]schema.Column) {
+	tableNames := make([]string, 0, len(colDefs))
+	for tableName := range colDefs {
+		tableNames = append(tableNames, tableName)
+	}
+	sort.Strings(tableNames)
+	var increment string
+	incrementRead := false
+	for _, tableName := range tableNames {
+		for colId, c := range colDefs[tableName] {
+			if c.AutoGen.GenerationType != constants.AUTO_INCREMENT {
+				continue
+			}
+			if !incrementRead {
+				increment = isi.getAutoIncrementIncrement(conv)
+				incrementRead = true
+			}
+			c.IdentityIncrement = increment
+			c.IdentityNextValue = isi.getEmptyTableNextValue(conv, tableName)
+			colDefs[tableName][colId] = c
+		}
+	}
+}
+
+// getAutoIncrementIncrement returns the server's auto_increment_increment.
+func (isi InfoSchemaImpl) getAutoIncrementIncrement(conv *internal.Conv) string {
+	var increment sql.NullString
+	if err := isi.Db.QueryRow("SELECT @@GLOBAL.auto_increment_increment").Scan(&increment); err != nil {
+		conv.Unexpected(fmt.Sprintf("couldn't get auto_increment_increment: %s", err))
+		return ""
+	}
+	return increment.String
+}
+
+// getEmptyTableNextValue returns the next AUTO_INCREMENT value of a table that
+// has no rows, or "" if the table has rows or the value can't be read.
+// SHOW CREATE TABLE is used because information_schema.TABLES.AUTO_INCREMENT
+// can be a cached, stale value (MySQL 8.0 information_schema_stats_expiry).
+func (isi InfoSchemaImpl) getEmptyTableNextValue(conv *internal.Conv, tableName string) string {
+	quote := func(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
+	table := quote(isi.DbName) + "." + quote(tableName)
+	var hasRows bool
+	if err := isi.Db.QueryRow(fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %s)", table)).Scan(&hasRows); err != nil {
+		conv.Unexpected(fmt.Sprintf("couldn't check whether table %s has rows: %s", tableName, err))
+		return ""
+	}
+	if hasRows {
+		return ""
+	}
+	var name, createTable string
+	if err := isi.Db.QueryRow(fmt.Sprintf("SHOW CREATE TABLE %s", table)).Scan(&name, &createTable); err != nil {
+		conv.Unexpected(fmt.Sprintf("couldn't get AUTO_INCREMENT value for table %s: %s", tableName, err))
+		return ""
+	}
+	if m := autoIncrementOptionRegex.FindStringSubmatch(createTable); m != nil {
+		return m[1]
+	}
+	// MySQL omits the option while the next value is 1.
+	return ""
 }
 
 func buildColumn(conv *internal.Conv, colId, colName, dataType, columnType, isNullable string, colDefault, colExtra, colGeneratedExpression sql.NullString, charMaxLen, numericPrecision, numericScale sql.NullInt64) schema.Column {
@@ -298,6 +375,22 @@ func buildColumn(conv *internal.Conv, colId, colName, dataType, columnType, isNu
 		DefaultValue:    defaultVal,
 		GeneratedColumn: generatedColumn,
 	}
+}
+
+// nonBinaryCollation returns a column collation if it compares values
+// differently from Spanner, which compares strings by their bytes, and ""
+// otherwise. Binary collations (binary, or a name ending in _bin such as
+// utf8mb4_bin or utf8mb4_0900_bin) compare by bytes or code point; any other
+// collation, such as utf8mb4_unicode_ci, does not.
+func nonBinaryCollation(collation sql.NullString) string {
+	c := strings.TrimSpace(collation.String)
+	if !collation.Valid || c == "" {
+		return ""
+	}
+	if l := strings.ToLower(c); l == "binary" || strings.HasSuffix(l, "_bin") {
+		return ""
+	}
+	return c
 }
 
 // GetConstraintsBatch returns a list of primary keys and by-column map of

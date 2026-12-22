@@ -269,10 +269,17 @@ func toSpannerType(conv *internal.Conv, spType string, srcType string, mods []in
 		case ddl.Int64:
 			return ddl.Type{Name: ddl.Int64}, []internal.SchemaIssue{internal.Widened}
 		default:
-			if baseType == "TIMESTAMP" {
+			switch baseType {
+			case "TIMESTAMP":
 				// Unlike the time zone aware variants, TIMESTAMP has no time zone.
 				return ddl.Type{Name: ddl.Timestamp}, []internal.SchemaIssue{internal.Datetime}
+			case "TIMESTAMP WITH TIME ZONE":
+				// Each value stores a time zone offset or region, which a
+				// Spanner TIMESTAMP does not keep.
+				return ddl.Type{Name: ddl.Timestamp}, []internal.SchemaIssue{internal.TimestampOffsetDropped}
 			}
+			// TIMESTAMP WITH LOCAL TIME ZONE values are normalized to the
+			// database time zone and store no offset.
 			return ddl.Type{Name: ddl.Timestamp}, nil
 		}
 	case "INTERVAL YEAR TO MONTH", "INTERVAL DAY TO SECOND":
