@@ -18,9 +18,11 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/spanner/ddl"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/webv2/session"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/webv2/types"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -130,6 +132,69 @@ func TestSetShardIdColumnAsPrimaryKeyPerTable_TruncatesKey(t *testing.T) {
 			assert.Equal(t, []string{"pk16"}, sessionState.Conv.TruncatedPrimaryKeys["t1"])
 			assert.Contains(t, sessionState.Conv.SchemaIssues["t1"].TableLevelIssues, internal.PrimaryKeyTruncated)
 			assert.Contains(t, sessionState.Conv.SpSchema["t1"].ColIds, "pk16")
+		})
+	}
+}
+
+func TestHasShardIdPrimaryKeyRule(t *testing.T) {
+	origState := *session.GetSessionState()
+	defer func() {
+		*session.GetSessionState() = origState
+	}()
+
+	trueVal := &types.ShardIdPrimaryKey{AddedAtTheStart: true}
+	tests := []struct {
+		name         string
+		rules        []internal.Rule
+		wantFound    bool
+		wantAtStart  bool
+	}{
+		{
+			name:        "typed ShardIdPrimaryKey struct",
+			rules:       []internal.Rule{{Type: constants.AddShardIdPrimaryKey, Data: types.ShardIdPrimaryKey{AddedAtTheStart: true}}},
+			wantFound:   true,
+			wantAtStart: true,
+		},
+		{
+			name:        "pointer to ShardIdPrimaryKey struct",
+			rules:       []internal.Rule{{Type: constants.AddShardIdPrimaryKey, Data: trueVal}},
+			wantFound:   true,
+			wantAtStart: true,
+		},
+		{
+			name:        "JSON-decoded map with AddedAtTheStart true",
+			rules:       []internal.Rule{{Type: constants.AddShardIdPrimaryKey, Data: map[string]interface{}{"AddedAtTheStart": true}}},
+			wantFound:   true,
+			wantAtStart: true,
+		},
+		{
+			name:        "JSON-decoded map with AddedAtTheStart false",
+			rules:       []internal.Rule{{Type: constants.AddShardIdPrimaryKey, Data: map[string]interface{}{"AddedAtTheStart": false}}},
+			wantFound:   true,
+			wantAtStart: false,
+		},
+		{
+			name:        "malformed rule skipped and subsequent valid rule decoded",
+			rules:       []internal.Rule{{Type: constants.AddShardIdPrimaryKey, Data: (*types.ShardIdPrimaryKey)(nil)}, {Type: constants.AddShardIdPrimaryKey, Data: make(chan int)}, {Type: constants.AddShardIdPrimaryKey, Data: map[string]interface{}{"AddedAtTheStart": "not-a-bool"}}, {Type: constants.AddShardIdPrimaryKey, Data: map[string]interface{}{"AddedAtTheStart": true}}},
+			wantFound:   true,
+			wantAtStart: true,
+		},
+		{
+			name:        "no shard id rule present",
+			rules:       []internal.Rule{{Type: constants.GlobalDataTypeChange}},
+			wantFound:   false,
+			wantAtStart: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sessionState := session.GetSessionState()
+			sessionState.Conv = internal.MakeConv()
+			sessionState.Conv.Rules = tc.rules
+			found, atStart := hasShardIdPrimaryKeyRule()
+			assert.Equal(t, tc.wantFound, found)
+			assert.Equal(t, tc.wantAtStart, atStart)
 		})
 	}
 }

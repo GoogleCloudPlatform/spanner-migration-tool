@@ -348,8 +348,10 @@ func (isi InfoSchemaImpl) GetInheritedTables(conv *internal.Conv) (map[string][]
 // GetColumns returns a list of Column objects and names
 func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAndName, constraints map[string][]string, primaryKeys []string) (map[string]schema.Column, []string, error) {
 	// is_generated and generation_expression exist on every PostgreSQL version;
-	// before 12 they are always NEVER and NULL.
-	q := `SELECT c.column_name, c.data_type, e.data_type, c.is_nullable, c.column_default, c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.is_generated, c.generation_expression
+	// before 12 they are always NEVER and NULL. collation_name is the collation
+	// of a column declared with a collation other than the database default
+	// (e.g. COLLATE "de-DE-x-icu"), and NULL otherwise.
+	q := `SELECT c.column_name, c.data_type, e.data_type, c.is_nullable, c.column_default, c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.is_generated, c.generation_expression, c.collation_name
               FROM information_schema.COLUMNS c LEFT JOIN information_schema.element_types e
                  ON ((c.table_catalog, c.table_schema, c.table_name, 'TABLE', c.dtd_identifier)
                      = (e.object_catalog, e.object_schema, e.object_name, e.object_type, e.collection_type_identifier))
@@ -365,10 +367,10 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 	colDefs := make(map[string]schema.Column)
 	var colIds []string
 	var colName, dataType, isNullable string
-	var colDefault, elementDataType, isGenerated, generationExpression sql.NullString
+	var colDefault, elementDataType, isGenerated, generationExpression, collation sql.NullString
 	var charMaxLen, numericPrecision, numericScale sql.NullInt64
 	for cols.Next() {
-		err := cols.Scan(&colName, &dataType, &elementDataType, &isNullable, &colDefault, &charMaxLen, &numericPrecision, &numericScale, &isGenerated, &generationExpression)
+		err := cols.Scan(&colName, &dataType, &elementDataType, &isNullable, &colDefault, &charMaxLen, &numericPrecision, &numericScale, &isGenerated, &generationExpression, &collation)
 		if err != nil {
 			conv.Unexpected(fmt.Sprintf("Can't scan: %v", err))
 			continue
@@ -425,6 +427,7 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 			AutoGen:         toAutoGen(isSerialColumn || isIdentityColumn),
 			DefaultValue:    defaultVal,
 			GeneratedColumn: generatedCol,
+			Collation:       nonByteOrderCollation(collation.String),
 		}
 		colDefs[colId] = c
 		colIds = append(colIds, colId)
@@ -436,7 +439,52 @@ func (isi InfoSchemaImpl) GetColumns(conv *internal.Conv, table common.SchemaAnd
 			colDefs[id] = cd
 		}
 	}
+	if len(serialCols) > 0 || len(identityCols) > 0 {
+		seqOpts := isi.getSequenceOptions(conv, table)
+		for id, cd := range colDefs {
+			if opts, ok := seqOpts[cd.Name]; ok && cd.AutoGen.GenerationType == constants.SERIAL {
+				cd.IdentitySeed, cd.IdentityIncrement = opts.start, opts.increment
+				colDefs[id] = cd
+			}
+		}
+	}
 	return colDefs, colIds, nil
+}
+
+// sequenceOptions holds the start value and increment of a column's sequence.
+type sequenceOptions struct {
+	start, increment string
+}
+
+// getSequenceOptions returns, by column name, the start value and increment of
+// the sequences behind the table's serial and identity columns. Spanner
+// identity columns have no increment and generate bit-reversed values, so these
+// are only reported, not migrated.
+func (isi InfoSchemaImpl) getSequenceOptions(conv *internal.Conv, table common.SchemaAndName) map[string]sequenceOptions {
+	q := `SELECT a.attname, s.seqstart::text, s.seqincrement::text FROM pg_attribute a
+        JOIN pg_sequence s ON s.seqrelid = pg_get_serial_sequence(a.attrelid::regclass::text, a.attname)::regclass
+        WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped;`
+	rows, err := isi.Db.Query(q, table.Schema+"."+table.Name)
+	if err != nil {
+		// pg_sequence is absent before PG 10.
+		if sqlState(err) == undefinedTable {
+			return nil
+		}
+		conv.Unexpected(fmt.Sprintf("Couldn't get sequence start value and increment for table %s.%s: %s", table.Schema, table.Name, err))
+		return nil
+	}
+	defer rows.Close()
+	res := make(map[string]sequenceOptions)
+	for rows.Next() {
+		var colName string
+		var opts sequenceOptions
+		if err := rows.Scan(&colName, &opts.start, &opts.increment); err != nil {
+			conv.Unexpected(fmt.Sprintf("Can't scan sequence options for table %s.%s: %s", table.Schema, table.Name, err))
+			continue
+		}
+		res[colName] = opts
+	}
+	return res
 }
 
 // getVirtualColumns returns a table's VIRTUAL generated columns (PostgreSQL 18+).
@@ -468,6 +516,9 @@ func (isi InfoSchemaImpl) getVirtualColumns(conv *internal.Conv, table common.Sc
 
 // undefinedColumn is the SQLSTATE for a reference to a column that doesn't exist.
 const undefinedColumn = "42703"
+
+// undefinedTable is the SQLSTATE for a reference to a table that doesn't exist.
+const undefinedTable = "42P01"
 
 // sqlState returns the SQLSTATE of a Postgres server error, or "" if err didn't
 // come from the server.
@@ -1011,4 +1062,17 @@ func (isi InfoSchemaImpl) PartitionParent(schema string, table string) (string, 
 		return "", "", false
 	}
 	return parentSchema, parentTable, true
+}
+
+// nonByteOrderCollation returns a column collation if it compares values
+// differently from Spanner, which compares strings by their bytes, and ""
+// otherwise. The C and POSIX collations compare by bytes, and "default" is the
+// database default; any other collation, such as "de-DE-x-icu" or "en_US",
+// does not compare by bytes.
+func nonByteOrderCollation(collation string) string {
+	switch collation {
+	case "", "default", "C", "POSIX":
+		return ""
+	}
+	return collation
 }

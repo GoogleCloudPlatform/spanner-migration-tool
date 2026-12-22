@@ -63,6 +63,18 @@ type Column struct {
 	AutoGen         ddl.AutoGenCol
 	DefaultValue    ddl.DefaultValue
 	GeneratedColumn ddl.GeneratedColumn
+	// IdentitySeed and IdentityIncrement are the source's identity start value
+	// and step, when the source reports them. IdentityNextValue is the value the
+	// source would generate next, for sources that keep no start value (MySQL
+	// AUTO_INCREMENT). Spanner identity columns keep none of them.
+	IdentitySeed      string `json:",omitempty"`
+	IdentityIncrement string `json:",omitempty"`
+	IdentityNextValue string `json:",omitempty"`
+	// Collation is the source collation of the column when it changes how the
+	// column's values compare or sort (e.g. a case-insensitive collation).
+	// Spanner has no column collation and compares strings by their bytes, so
+	// the collation is not migrated and is reported. Empty otherwise.
+	Collation string `json:",omitempty"`
 }
 
 // ForeignKey represents a foreign key.
