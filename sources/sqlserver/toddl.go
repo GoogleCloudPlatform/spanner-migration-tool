@@ -249,9 +249,12 @@ func toSpannerTypeInternal(spDialect string, srcType schema.Type, spType string,
 	case "datetimeoffset":
 		switch spType {
 		case ddl.String:
-			return ddl.Type{Name: ddl.String, Len: ddl.MaxLength}, []internal.SchemaIssue{internal.Datetime}
+			// The value is kept as text, offset included.
+			return ddl.Type{Name: ddl.String, Len: ddl.MaxLength}, []internal.SchemaIssue{internal.Widened}
 		default:
-			return ddl.Type{Name: ddl.Timestamp}, nil
+			// Each value stores a time zone offset, which a Spanner TIMESTAMP
+			// does not keep.
+			return ddl.Type{Name: ddl.Timestamp}, []internal.SchemaIssue{internal.TimestampOffsetDropped}
 		}
 	case "varchar", "char", "nvarchar", "nchar":
 		switch spType {

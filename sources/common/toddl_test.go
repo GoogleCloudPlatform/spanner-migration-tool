@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
@@ -1090,6 +1091,26 @@ func TestApplyExpressionGeneratedColumnPKErrors(t *testing.T) {
 // another type keeps its type and loses the identity: if it is not part of the primary
 // key, it gets a warning; if it is, a new INT64 identity column replaces it in the
 // primary key and a unique index keeps the source primary key columns unique.
+func TestHasNonDefaultIdentityOptions(t *testing.T) {
+	tests := []struct {
+		name string
+		col  schema.Column
+		want bool
+	}{
+		{"nothing reported", schema.Column{}, false},
+		{"start value and increment 1", schema.Column{IdentitySeed: "1", IdentityIncrement: "1"}, false},
+		{"start value other than 1", schema.Column{IdentitySeed: "1000", IdentityIncrement: "1"}, true},
+		{"increment other than 1", schema.Column{IdentitySeed: "1", IdentityIncrement: "2"}, true},
+		{"next value 1", schema.Column{IdentityNextValue: "1", IdentityIncrement: "1"}, false},
+		{"next value other than 1", schema.Column{IdentityNextValue: "1000", IdentityIncrement: "1"}, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, hasNonDefaultIdentityOptions(tc.col))
+		})
+	}
+}
+
 func TestSchemaToSpannerDDLHelper_IdentityColumnType(t *testing.T) {
 	identity := &ddl.AutoGenCol{Name: constants.IDENTITY, GenerationType: constants.IDENTITY}
 	srcAutoGen := ddl.AutoGenCol{Name: constants.AUTO_INCREMENT, GenerationType: constants.AUTO_INCREMENT}
@@ -1102,7 +1123,45 @@ func TestSchemaToSpannerDDLHelper_IdentityColumnType(t *testing.T) {
 		expectedAuto   ddl.AutoGenCol
 		expectedIssues []internal.SchemaIssue
 		expectNewPk    bool
+		seed, incr     string
 	}{
+		{
+			name:           "INT64 identity with a seed and increment other than 1 gets a warning",
+			mappedType:     ddl.Type{Name: ddl.Int64},
+			autoGen:        identity,
+			expectedAuto:   *identity,
+			seed:           "1000",
+			incr:           "10",
+			expectedIssues: []internal.SchemaIssue{internal.IdentitySkipRange, internal.IdentityOptionsNotMigrated},
+		},
+		{
+			name:           "INT64 identity with seed 1 and increment 1 gets no warning",
+			mappedType:     ddl.Type{Name: ddl.Int64},
+			autoGen:        identity,
+			expectedAuto:   *identity,
+			seed:           "1",
+			incr:           "1",
+			expectedIssues: []internal.SchemaIssue{internal.IdentitySkipRange},
+		},
+		{
+			name:           "INT64 identity with only a non-default increment gets a warning",
+			mappedType:     ddl.Type{Name: ddl.Int64},
+			autoGen:        identity,
+			expectedAuto:   *identity,
+			seed:           "1",
+			incr:           "-1",
+			expectedIssues: []internal.SchemaIssue{internal.IdentitySkipRange, internal.IdentityOptionsNotMigrated},
+		},
+		{
+			name:           "NUMERIC identity with a seed only reports that the identity is lost",
+			primaryKeys:    []schema.Key{{ColId: "c2"}},
+			mappedType:     ddl.Type{Name: ddl.Numeric},
+			autoGen:        identity,
+			expectedAuto:   ddl.AutoGenCol{},
+			seed:           "1000",
+			incr:           "10",
+			expectedIssues: []internal.SchemaIssue{internal.IdentityTypeNotSupported},
+		},
 		{
 			name:           "INT64 identity primary key is unchanged",
 			primaryKeys:    []schema.Key{{ColId: "c1"}},
@@ -1164,7 +1223,7 @@ func TestSchemaToSpannerDDLHelper_IdentityColumnType(t *testing.T) {
 				ColIds:      []string{"c1", "c2"},
 				PrimaryKeys: tc.primaryKeys,
 				ColDefs: map[string]schema.Column{
-					"c1": {Name: "ID", Id: "c1", NotNull: true, Type: schema.Type{Name: "NUMBER"}, AutoGen: srcAutoGen},
+					"c1": {Name: "ID", Id: "c1", NotNull: true, Type: schema.Type{Name: "NUMBER"}, AutoGen: srcAutoGen, IdentitySeed: tc.seed, IdentityIncrement: tc.incr},
 					"c2": {Name: "synth_id", Id: "c2", NotNull: true, Type: schema.Type{Name: "VARCHAR2"}},
 				},
 			}
@@ -1547,6 +1606,53 @@ func TestCheckConstraintRenameReportedInNameChangesAndTableIssues(t *testing.T) 
 				Description: "Names must adhere to the spanner regular expression {a-z|A-Z}[{a-z|A-Z|0-9|_}+], Check Constraint 'проверка_ck' is mapped to 'A________ck' for table 'ITEMS'",
 			},
 		}, rep.TableReports[0].Issues[0].IssueList)
+	}
+}
+
+// TestCollationNotMigratedReport checks that a column whose source collation
+// is not migrated (Spanner has no column collation) is reported as one
+// warning per table naming each column and its collation, instead of the
+// table being rated as mapped cleanly.
+func TestCollationNotMigratedReport(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SetSchemaMode()
+
+	srcTable := schema.Table{
+		Name:        "ITEMS",
+		Id:          "t1",
+		ColIds:      []string{"c1", "c2", "c3"},
+		PrimaryKeys: []schema.Key{{ColId: "c1", Order: 1}},
+		ColDefs: map[string]schema.Column{
+			"c1": {Name: "ID", Id: "c1", NotNull: true, Type: schema.Type{Name: "VARCHAR2", Mods: []int64{10}}},
+			"c2": {Name: "CODE", Id: "c2", Type: schema.Type{Name: "CHAR", Mods: []int64{10}}, Collation: "BINARY_CI"},
+			"c3": {Name: "TITLE", Id: "c3", Type: schema.Type{Name: "VARCHAR2", Mods: []int64{30}}, Collation: "BINARY_CI"},
+		},
+	}
+	conv.SrcSchema["t1"] = srcTable
+
+	mockToddl := new(MockToDdl)
+	mockToddl.On("ToSpannerType", mock.Anything, "", mock.Anything, mock.Anything).Return(ddl.Type{Name: ddl.String, Len: 30}, []internal.SchemaIssue(nil))
+
+	ss := SchemaToSpannerImpl{}
+	assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, srcTable, false))
+	assert.Equal(t, []internal.SchemaIssue(nil), conv.SchemaIssues["t1"].ColumnLevelIssues["c1"])
+	assert.Equal(t, []internal.SchemaIssue{internal.CollationNotMigrated}, conv.SchemaIssues["t1"].ColumnLevelIssues["c2"])
+	assert.Equal(t, []internal.SchemaIssue{internal.CollationNotMigrated}, conv.SchemaIssues["t1"].ColumnLevelIssues["c3"])
+
+	rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.ORACLE, "testdb", conv, nil, true, true)
+	if assert.Equal(t, 1, len(rep.TableReports)) {
+		tr := rep.TableReports[0]
+		assert.Equal(t, int64(1), tr.SchemaReport.Warnings)
+		assert.NotEqual(t, "EXCELLENT", tr.SchemaReport.Rating)
+		if assert.Equal(t, 1, len(tr.Issues)) {
+			brief := "Spanner has no column collation and compares and sorts strings by their bytes, so comparisons, sorting and case or accent matching can differ from the source"
+			assert.Equal(t, []reports.Issue{
+				{
+					Category:    "COLLATION_NOT_MIGRATED",
+					Description: "Table 'ITEMS': The source collation of columns 'CODE' (BINARY_CI), 'TITLE' (BINARY_CI) is not migrated. " + brief,
+				},
+			}, tr.Issues[0].IssueList)
+		}
 	}
 }
 
@@ -2003,5 +2109,58 @@ func TestSchemaToSpannerDDL_IndexKeyColumnLimit(t *testing.T) {
 				assert.Equal(t, tc.expectedUnexpected, conv.Stats.Unexpected)
 			}
 		})
+	}
+}
+
+// An index named PRIMARY_KEY (in any letter case) is renamed, since Spanner
+// reserves that name, and the rename is reported (#1485).
+func TestSchemaToSpannerDDLHelper_ReservedIndexName(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SetSchemaMode()
+
+	srcTable := schema.Table{
+		Name:        "items",
+		Id:          "t1",
+		ColIds:      []string{"c1", "c2"},
+		PrimaryKeys: []schema.Key{{ColId: "c1", Order: 1}},
+		ColDefs: map[string]schema.Column{
+			"c1": {Name: "id", Id: "c1", NotNull: true, Type: schema.Type{Name: "int"}},
+			"c2": {Name: "v", Id: "c2", Type: schema.Type{Name: "varchar", Mods: []int64{10}}},
+		},
+		Indexes: []schema.Index{{Id: "i1", Name: "primary_key", Keys: []schema.Key{{ColId: "c2", Order: 1}}}},
+	}
+	conv.SrcSchema["t1"] = srcTable
+
+	mockToddl := new(MockToDdl)
+	mockToddl.On("ToSpannerType", mock.Anything, "", schema.Type{Name: "int"}, true).Return(ddl.Type{Name: ddl.Int64}, []internal.SchemaIssue(nil))
+	mockToddl.On("ToSpannerType", mock.Anything, "", schema.Type{Name: "varchar", Mods: []int64{10}}, false).Return(ddl.Type{Name: ddl.String, Len: 10}, []internal.SchemaIssue(nil))
+
+	ss := SchemaToSpannerImpl{}
+	assert.Nil(t, ss.SchemaToSpannerDDLHelper(conv, mockToddl, srcTable, false))
+
+	spIndexes := conv.SpSchema["t1"].Indexes
+	if !assert.Equal(t, 1, len(spIndexes)) {
+		return
+	}
+	spIndexName := spIndexes[0].Name
+	assert.False(t, strings.EqualFold(spIndexName, "PRIMARY_KEY"), spIndexName)
+
+	rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.MYSQL, "testdb", conv, nil, true, true)
+	assert.Equal(t, []reports.NameChange{
+		{
+			NameChangeType: "Index",
+			SourceTable:    "items",
+			OldName:        "primary_key",
+			NewName:        spIndexName,
+		},
+	}, rep.NameChanges)
+	if assert.Equal(t, 1, len(rep.TableReports)) && assert.Equal(t, 1, len(rep.TableReports[0].Issues)) {
+		assert.Equal(t, "Warning", rep.TableReports[0].Issues[0].IssueType)
+		assert.Equal(t, []reports.Issue{
+			{
+				Category:    "RESERVED_INDEX_NAME",
+				Description: "Spanner reserves the index name PRIMARY_KEY for the primary key of every table, Index 'primary_key' is mapped to '" + spIndexName + "' for table 'items'",
+			},
+		}, rep.TableReports[0].Issues[0].IssueList)
 	}
 }

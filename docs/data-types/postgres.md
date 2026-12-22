@@ -160,6 +160,11 @@ differences. For example, even `VARCHAR(n)` has some special treatment of
 spaces: strings longer than the specified length are silently truncated if the
 extra characters are all spaces.
 
+Column collations are not migrated: Spanner has no column collation and compares and sorts
+strings by their bytes, so comparisons, sorting and case or accent matching can differ from
+PostgreSQL. The report lists the columns declared with a collation other than the database
+default, unless the collation is `C` or `POSIX`, which compare by bytes.
+
 ## Storage Use
 
 The tool maps several PostgreSQL types to Spanner types that use more storage.
