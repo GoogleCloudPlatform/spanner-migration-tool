@@ -51,16 +51,34 @@ func (gi *GetInfoImpl) getInfoSchemaForShard(migrationProjectId string, shardCon
 	params["dbName"] = shardConnInfo.DbName
 	params["port"] = shardConnInfo.Port
 	params["password"] = shardConnInfo.Password
-	//while adding other sources, a switch-case will be added here on the basis of the driver input param passed.
-	//pased on the driver name, profiles.NewSourceProfileConnection<DBName> will need to be called to create
-	//the source profile information.
-	getUtilsInfo := utils.GetUtilInfoImpl{}
-	sourceProfileConnectionMySQL, err := sourceProfileDialect.NewSourceProfileConnectionMySQL(params, &getUtilsInfo)
-	if err != nil {
-		return nil, fmt.Errorf("cannot parse connection configuration for the primary shard")
+	if shardConnInfo.Schema != "" {
+		params["schema"] = shardConnInfo.Schema
 	}
-	sourceProfileConnection := profiles.SourceProfileConnection{Mysql: sourceProfileConnectionMySQL, Ty: profiles.SourceProfileConnectionTypeMySQL}
-	//create a source profile which contains the sourceProfileConnection object for the primary shard
+	getUtilsInfo := utils.GetUtilInfoImpl{}
+	var sourceProfileConnection profiles.SourceProfileConnection
+	switch driver {
+	case constants.MYSQL:
+		mysqlConn, err := sourceProfileDialect.NewSourceProfileConnectionMySQL(params, &getUtilsInfo)
+		if err != nil {
+			return nil, fmt.Errorf("cannot parse connection configuration for shard: %w", err)
+		}
+		sourceProfileConnection = profiles.SourceProfileConnection{Mysql: mysqlConn, Ty: profiles.SourceProfileConnectionTypeMySQL}
+	case constants.SQLSERVER:
+		sqlServerConn, err := sourceProfileDialect.NewSourceProfileConnectionSqlServer(params, &getUtilsInfo)
+		if err != nil {
+			return nil, fmt.Errorf("cannot parse connection configuration for shard: %w", err)
+		}
+		sourceProfileConnection = profiles.SourceProfileConnection{SqlServer: sqlServerConn, Ty: profiles.SourceProfileConnectionTypeSqlServer}
+	case constants.ORACLE:
+		oracleConn, err := sourceProfileDialect.NewSourceProfileConnectionOracle(params, &getUtilsInfo)
+		if err != nil {
+			return nil, fmt.Errorf("cannot parse connection configuration for shard: %w", err)
+		}
+		sourceProfileConnection = profiles.SourceProfileConnection{Oracle: oracleConn, Ty: profiles.SourceProfileConnectionTypeOracle}
+	default:
+		return nil, fmt.Errorf("driver %s not supported for sharded migration", driver)
+	}
+	//create a source profile which contains the sourceProfileConnection object for the shard
 	//this is done because GetSQLConnectionStr() should not be aware of sharding
 	newSourceProfile := profiles.SourceProfile{Conn: sourceProfileConnection, Ty: profiles.SourceProfileTypeConnection}
 	newSourceProfile.Driver = driver

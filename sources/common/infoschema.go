@@ -124,6 +124,28 @@ type NonPublicTableProvider interface {
 	GetNonPublicTables() ([]SchemaAndName, error)
 }
 
+// TemporalTableProvider is an optional interface for sources with temporal
+// tables (SQL Server system-versioned tables, Oracle PERIOD FOR). It returns
+// the temporal tables of the database keyed by TableKey. Spanner has no
+// temporal tables, so they are only reported.
+type TemporalTableProvider interface {
+	GetTemporalTables() (map[string]schema.TemporalTable, error)
+}
+
+// MaskedColumnProvider is an optional interface for sources with dynamic data
+// masking (SQL Server MASKED WITH). It returns the masking function of each
+// masked column, keyed by TableKey and then column name. Spanner has no
+// column masking, so it is only reported.
+type MaskedColumnProvider interface {
+	GetMaskedColumns() (map[string]map[string]string, error)
+}
+
+// TableKey is the key of a source table in the maps returned by
+// TemporalTableProvider and MaskedColumnProvider.
+func TableKey(schemaName, tableName string) string {
+	return schemaName + "." + tableName
+}
+
 // SequenceTriggerProvider is an optional interface for sources that inspect
 // enabled BEFORE INSERT triggers populating columns from a source sequence.
 // Returns tableName -> colName -> triggerName.
@@ -266,6 +288,8 @@ func (is *InfoSchemaImpl) GenerateSrcSchema(conv *internal.Conv, infoSchema Info
 	resolveSequenceTableCollisions(conv)
 	annotateInheritedTables(conv, infoSchema)
 	annotateNonPublicTables(conv, infoSchema)
+	annotateTemporalTables(conv, infoSchema)
+	annotateMaskedColumns(conv, infoSchema)
 	annotateSequenceTriggers(conv, infoSchema)
 	annotateRangePartitions(conv, infoSchema)
 	internal.ResolveForeignKeyIds(conv.SrcSchema)
@@ -274,21 +298,18 @@ func (is *InfoSchemaImpl) GenerateSrcSchema(conv *internal.Conv, infoSchema Info
 
 // resolveSequenceTableCollisions renames any registered source sequence whose
 // name collides case-insensitively with a source table name (so the table keeps
-// its name in Spanner) and updates every column AutoGen referencing it.
+// its name in Spanner) by reusing internal.GetSpannerValidName, and updates
+// every column AutoGen referencing it.
 func resolveSequenceTableCollisions(conv *internal.Conv) {
 	if len(conv.SrcSequences) == 0 || len(conv.SrcSchema) == 0 {
 		return
 	}
-	tableNames := make(map[string]bool, len(conv.SrcSchema)*2)
-	for _, tbl := range conv.SrcSchema {
-		tableNames[strings.ToLower(tbl.Name)] = true
-		fixed, _ := internal.FixName(tbl.Name)
-		tableNames[strings.ToLower(fixed)] = true
+	nameConv := &internal.Conv{UsedNames: make(map[string]bool, len(conv.SrcSchema)+len(conv.SrcSequences))}
+	for _, tableId := range GetSortedTableIdsBySrcName(conv.SrcSchema) {
+		internal.GetSpannerValidName(nameConv, conv.SrcSchema[tableId].Name)
 	}
-	usedSeqNames := make(map[string]bool, len(conv.SrcSequences))
 	seqIds := make([]string, 0, len(conv.SrcSequences))
-	for id, seq := range conv.SrcSequences {
-		usedSeqNames[strings.ToLower(seq.Name)] = true
+	for id := range conv.SrcSequences {
 		seqIds = append(seqIds, id)
 	}
 	sort.Slice(seqIds, func(i, j int) bool {
@@ -297,26 +318,31 @@ func resolveSequenceTableCollisions(conv *internal.Conv) {
 		}
 		return seqIds[i] < seqIds[j]
 	})
-	renamed := map[string]string{}
+
+	// Reserve non-colliding sequence names first so renaming a colliding sequence
+	// cannot steal another sequence's original name.
+	var collidingIds []string
 	for _, id := range seqIds {
 		seq := conv.SrcSequences[id]
-		if !tableNames[strings.ToLower(seq.Name)] {
+		fixed, _ := internal.FixName(seq.Name)
+		if nameConv.UsedNames[strings.ToLower(fixed)] {
+			collidingIds = append(collidingIds, id)
 			continue
 		}
-		oldName := seq.Name
-		base := oldName + "_seq"
-		candidate := base
-		for n := 2; tableNames[strings.ToLower(candidate)] || usedSeqNames[strings.ToLower(candidate)]; n++ {
-			candidate = fmt.Sprintf("%s_%d", base, n)
-		}
-		delete(usedSeqNames, strings.ToLower(oldName))
-		usedSeqNames[strings.ToLower(candidate)] = true
-		seq.Name = candidate
-		conv.SrcSequences[id] = seq
-		renamed[oldName] = candidate
+		internal.GetSpannerValidName(nameConv, seq.Name)
 	}
-	if len(renamed) == 0 {
+	if len(collidingIds) == 0 {
 		return
+	}
+
+	renamed := make(map[string]string, len(collidingIds))
+	for _, id := range collidingIds {
+		seq := conv.SrcSequences[id]
+		oldName := seq.Name
+		newName := internal.GetSpannerValidName(nameConv, oldName)
+		seq.Name = newName
+		conv.SrcSequences[id] = seq
+		renamed[oldName] = newName
 	}
 	for tableId, tbl := range conv.SrcSchema {
 		changed := false
@@ -350,6 +376,69 @@ func annotateInheritedTables(conv *internal.Conv, infoSchema InfoSchema) {
 			table.InheritedFrom = parents
 			conv.SrcSchema[tableId] = table
 		}
+	}
+}
+
+// annotateTemporalTables records the temporal period and history table link
+// of each source temporal table, so that their loss is reported.
+func annotateTemporalTables(conv *internal.Conv, infoSchema InfoSchema) {
+	provider, ok := infoSchema.(TemporalTableProvider)
+	if !ok {
+		return
+	}
+	temporal, err := provider.GetTemporalTables()
+	if err != nil {
+		logger.Log.Warn(fmt.Sprintf("Couldn't get temporal tables, so they are not reported: %s", err))
+		return
+	}
+	for tableId, table := range conv.SrcSchema {
+		if t, ok := temporal[TableKey(table.Schema, table.Name)]; ok {
+			t := t
+			table.Temporal = &t
+			periodChecks := map[string]bool{}
+			for _, p := range t.Periods {
+				if p.CheckConstraint != "" {
+					periodChecks[p.CheckConstraint] = true
+				}
+			}
+			if len(periodChecks) > 0 {
+				var checks []schema.CheckConstraint
+				for _, cc := range table.CheckConstraints {
+					if !periodChecks[cc.Name] {
+						checks = append(checks, cc)
+					}
+				}
+				table.CheckConstraints = checks
+			}
+			conv.SrcSchema[tableId] = table
+		}
+	}
+}
+
+// annotateMaskedColumns records the masking function of each masked source
+// column, so that its loss is reported.
+func annotateMaskedColumns(conv *internal.Conv, infoSchema InfoSchema) {
+	provider, ok := infoSchema.(MaskedColumnProvider)
+	if !ok {
+		return
+	}
+	masked, err := provider.GetMaskedColumns()
+	if err != nil {
+		logger.Log.Warn(fmt.Sprintf("Couldn't get masked columns, so they are not reported: %s", err))
+		return
+	}
+	for tableId, table := range conv.SrcSchema {
+		cols, ok := masked[TableKey(table.Schema, table.Name)]
+		if !ok {
+			continue
+		}
+		for colId, col := range table.ColDefs {
+			if fn, ok := cols[col.Name]; ok {
+				col.MaskingFunction = fn
+				table.ColDefs[colId] = col
+			}
+		}
+		conv.SrcSchema[tableId] = table
 	}
 }
 

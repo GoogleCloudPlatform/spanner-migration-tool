@@ -859,7 +859,6 @@ func TestPrintAutoGenCol(t *testing.T) {
 	for _, tc := range tests {
 		assert.Equal(t, tc.expected, tc.agc.PrintAutoGenCol(Config{SpDialect: constants.DIALECT_GOOGLESQL}, tc.ty))
 	}
-	assert.Equal(t, " DEFAULT (GET_NEXT_SEQUENCE_VALUE(SEQUENCE `ORDERS_SEQ`))", AutoGenCol{Name: "ORDERS_SEQ", GenerationType: constants.SEQUENCE}.PrintAutoGenCol(Config{SpDialect: constants.DIALECT_GOOGLESQL, ProtectIds: true}, Type{Name: Int64}))
 }
 
 func TestPGPrintAutoGenCol(t *testing.T) {
@@ -880,7 +879,22 @@ func TestPGPrintAutoGenCol(t *testing.T) {
 	for _, tc := range tests {
 		assert.Equal(t, tc.expected, tc.agc.PGPrintAutoGenCol(Config{SpDialect: constants.DIALECT_POSTGRESQL}, tc.ty))
 	}
-	assert.Equal(t, ` DEFAULT NEXTVAL('"ORDERS_SEQ"')`, AutoGenCol{Name: "ORDERS_SEQ", GenerationType: constants.SEQUENCE}.PGPrintAutoGenCol(Config{SpDialect: constants.DIALECT_POSTGRESQL, ProtectIds: true}, Type{Name: Int64}))
+}
+
+// The sequence name in a column default must be quoted the same way as in
+// CREATE SEQUENCE; otherwise PostgreSQL folds a mixed-case name to lower case.
+func TestPrintAutoGenColSequenceProtectIds(t *testing.T) {
+	agc := AutoGenCol{Name: "items_Seq", GenerationType: constants.SEQUENCE}
+	seq := Sequence{Name: "items_Seq"}
+	ty := Type{Name: Int64}
+
+	gsql := Config{SpDialect: constants.DIALECT_GOOGLESQL, ProtectIds: true}
+	assert.Equal(t, " DEFAULT (GET_NEXT_SEQUENCE_VALUE(SEQUENCE `items_Seq`))", agc.PrintAutoGenCol(gsql, ty))
+	assert.Equal(t, "CREATE SEQUENCE `items_Seq`", seq.PrintSequence(gsql))
+
+	pg := Config{SpDialect: constants.DIALECT_POSTGRESQL, ProtectIds: true}
+	assert.Equal(t, ` DEFAULT NEXTVAL('"items_Seq"')`, agc.PGPrintAutoGenCol(pg, ty))
+	assert.Equal(t, `CREATE SEQUENCE "items_Seq"`, seq.PGPrintSequence(pg))
 }
 
 func TestPGPrintIdentityCol(t *testing.T) {

@@ -570,6 +570,8 @@ func (agc AutoGenCol) PrintAutoGenCol(c Config, ty Type) string {
 		return " DEFAULT (GENERATE_UUID())"
 	}
 	if agc.GenerationType == constants.SEQUENCE {
+		// Quote the name the same way CREATE SEQUENCE does, so both refer to
+		// the same sequence.
 		return fmt.Sprintf(" DEFAULT (GET_NEXT_SEQUENCE_VALUE(SEQUENCE %s))", c.quote(agc.Name))
 	}
 	if agc.GenerationType == constants.IDENTITY {
@@ -588,6 +590,9 @@ func (agc AutoGenCol) PGPrintAutoGenCol(c Config, ty Type) string {
 		return " DEFAULT (spanner.generate_uuid())"
 	}
 	if agc.GenerationType == constants.SEQUENCE {
+		// NEXTVAL parses its argument as an identifier, so an unquoted
+		// mixed-case name is folded to lower case and no longer matches the
+		// quoted name used by CREATE SEQUENCE.
 		return fmt.Sprintf(" DEFAULT NEXTVAL('%s')", c.quote(agc.Name))
 	}
 	if agc.GenerationType == constants.IDENTITY {

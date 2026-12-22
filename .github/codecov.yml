@@ -46,7 +46,6 @@ component_management:
         - type: project
           informational: true
 ignore:
-  - ".docker"
   - ".github"
   - "docs"
   - "**/mocks.go"

@@ -50,6 +50,33 @@ type Table struct {
 	DisabledForeignKeys      []string `json:",omitempty"` // Names of source foreign keys skipped because they were disabled.
 	DisabledCheckConstraints []string `json:",omitempty"` // Names of source check constraints skipped because they were disabled.
 	DisabledIndexes          []string `json:",omitempty"` // Names of source indexes skipped because they were disabled or unusable.
+	// Temporal is set when the table is a source temporal table, or the
+	// history table of one. Spanner has no temporal tables, so it is only
+	// reported.
+	Temporal *TemporalTable `json:",omitempty"`
+}
+
+// TemporalTable describes the temporal behavior of a source table that is not
+// migrated: its periods (SQL Server SYSTEM_TIME, Oracle PERIOD FOR), and for a
+// SQL Server system-versioned table, the history table that keeps old rows.
+type TemporalTable struct {
+	Periods      []TemporalPeriod `json:",omitempty"`
+	HistoryTable string           `json:",omitempty"` // History table of a system-versioned table.
+	// HistoryOf is set on a history table: the system-versioned table whose
+	// old rows it keeps.
+	HistoryOf string `json:",omitempty"`
+}
+
+// TemporalPeriod is a source period: a pair of start and end columns that the
+// source database maintains (SQL Server) or queries by (Oracle).
+type TemporalPeriod struct {
+	Name        string `json:",omitempty"` // e.g. SYSTEM_TIME.
+	StartColumn string `json:",omitempty"`
+	EndColumn   string `json:",omitempty"`
+	// CheckConstraint is the check constraint the source database created
+	// for the period (Oracle). It refers to the period, which is not
+	// migrated, so it is dropped instead of reported as a failed constraint.
+	CheckConstraint string `json:",omitempty"`
 }
 
 // Column represents a database column.
@@ -75,6 +102,10 @@ type Column struct {
 	// Spanner has no column collation and compares strings by their bytes, so
 	// the collation is not migrated and is reported. Empty otherwise.
 	Collation string `json:",omitempty"`
+	// MaskingFunction is the source dynamic data masking function of the
+	// column (e.g. default()). Spanner has no column masking, so it is not
+	// migrated and is reported. Empty if the column is not masked.
+	MaskingFunction string `json:",omitempty"`
 	// SequenceTrigger is the name of an enabled source BEFORE INSERT trigger
 	// that populates this column from a sequence (e.g. Oracle SEQUENCE + trigger).
 	// Triggers are not migrated, so a leading primary key column populated this
