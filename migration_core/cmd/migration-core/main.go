@@ -32,7 +32,7 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	context.AfterFunc(ctx, stop)
-	if err := run(ctx, os.Args[1:], os.Stderr, os.Getenv, net.Listen, logger, store.MigrateSchema); err != nil {
+	if err := run(ctx, os.Args[1:], os.Stderr, os.Getenv, net.Listen, logger, store.MigrateSchema, openSpannerStore); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			os.Exit(0)
 		}
