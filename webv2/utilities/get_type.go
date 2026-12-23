@@ -79,6 +79,12 @@ func GetType(conv *internal.Conv, newType, tableId, colId string) (ddl.CreateTab
 	if srcCol.Ignored.AutoIncrement {
 		issues = append(issues, internal.AutoIncrement)
 	}
+	if srcCol.IsRangePartitionKey && ty.Name == ddl.Timestamp {
+		issues = append(issues, internal.RowDeletionPolicySuggestion)
+	}
+	if (srcCol.SequenceTrigger != "" || srcCol.UnmigratedSequence != "") && sp.ColDefs[colId].AutoGen.GenerationType == "" && isLeadingPrimaryKey(sp.PrimaryKeys, colId) {
+		issues = append(issues, internal.SequenceHotspot)
+	}
 	if conv.SchemaIssues != nil && len(issues) > 0 {
 		conv.SchemaIssues[tableId].ColumnLevelIssues[colId] = issues
 	}
@@ -86,4 +92,14 @@ func GetType(conv *internal.Conv, newType, tableId, colId string) (ddl.CreateTab
 		ty.IsArray = len(srcCol.Type.ArrayBounds) == 1
 	}
 	return sp, ty, nil
+}
+
+func isLeadingPrimaryKey(pks []ddl.IndexKey, colId string) bool {
+	first := -1
+	for i, pk := range pks {
+		if first == -1 || pk.Order < pks[first].Order {
+			first = i
+		}
+	}
+	return first != -1 && pks[first].ColId == colId
 }

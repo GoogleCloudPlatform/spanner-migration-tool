@@ -674,6 +674,30 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 						}
 						l = append(l, toAppend)
 					}
+				case internal.SequenceHotspot:
+					srcCol := srcSchema.ColDefs[colId]
+					var desc string
+					if srcCol.SequenceTrigger != "" {
+						desc = fmt.Sprintf("Table '%s': Leading primary key column '%s' is populated by trigger '%s' using a source sequence. %s", spSchema.Name, spColName, srcCol.SequenceTrigger, IssueDB[i].Brief)
+					} else if srcCol.UnmigratedSequence != "" {
+						desc = fmt.Sprintf("Table '%s': Leading primary key column '%s' takes its default from sequence '%s' of type %s (mapped to %s), while Spanner sequences require INT64 so the sequence was not migrated. %s", spSchema.Name, spColName, srcCol.UnmigratedSequence, srcColType, spColType, IssueDB[i].Brief)
+					} else {
+						desc = fmt.Sprintf("Table '%s': Leading primary key column '%s' uses an unmigrated source sequence. %s", spSchema.Name, spColName, IssueDB[i].Brief)
+					}
+					if !Contains(l, desc) {
+						l = append(l, Issue{
+							Category:    IssueDB[i].Category,
+							Description: desc,
+						})
+					}
+				case internal.RowDeletionPolicySuggestion:
+					desc := fmt.Sprintf("Table '%s': Column '%s' is a RANGE partition key in the source database. %s", spSchema.Name, spColName, IssueDB[i].Brief)
+					if !Contains(l, desc) {
+						l = append(l, Issue{
+							Category:    IssueDB[i].Category,
+							Description: desc,
+						})
+					}
 				case internal.InterleavedNotInOrder:
 					parent, _, _ := getInterleaveDetail(conv, tableId, colId, i)
 					str := fmt.Sprintf(" Table '%s' can be interleaved with table '%s' %s '%s' and Column '%s'", spSchema.Name, parent, IssueDB[i].Brief, spSchema.Name, spColName)
@@ -1040,6 +1064,10 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.ForeignKeyColumnTypeAligned: {Brief: "Column type was changed to match the referenced foreign key column", Severity: warning, Category: "FOREIGN_KEY_COLUMN_TYPE_ALIGNED"},
 	internal.NumericIndexNotSupported:    {Brief: "Spanner PostgreSQL does not support indexes on NUMERIC columns", Severity: warning, Category: "NUMERIC_INDEX_NOT_SUPPORTED"},
 	internal.ForeignKeyTypeMismatch:      {Brief: "Foreign key was skipped because its column types are incompatible with Spanner", Severity: warning, Category: "FOREIGN_KEY_TYPE_MISMATCH"},
+	internal.SequenceHotspot: {Brief: "Inserting monotonically increasing sequence values into a leading primary key can create a write hotspot in Spanner. Consider using Spanner IDENTITY or a BIT_REVERSED_POSITIVE sequence (with an INT64 column), UUID, or a hash-prefixed composite primary key", Severity: warning, Category: "SEQUENCE_HOTSPOT",
+		CategoryDescription: "Leading primary key column populated by an unmigrated sequence can create a write hotspot"},
+	internal.RowDeletionPolicySuggestion: {Brief: "Spanner splits tables automatically; if partitioning is used for time-based data retention (such as DROP PARTITION), consider configuring a Spanner Row Deletion Policy (TTL) on this column", Severity: suggestion, Category: "ROW_DELETION_POLICY_SUGGESTION",
+		CategoryDescription: "Date/timestamp RANGE-partitioned table may benefit from a Spanner Row Deletion Policy (TTL)"},
 }
 
 type Severity int

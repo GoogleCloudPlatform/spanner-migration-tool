@@ -2060,3 +2060,39 @@ func TestSchemaToSpannerDDLHelper_ReservedIndexName(t *testing.T) {
 		}, rep.TableReports[0].Issues[0].IssueList)
 	}
 }
+
+func TestSequenceAutoGenSkippedWhenNonInt64(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SetSchemaMode()
+	conv.SrcSequences["s1"] = ddl.Sequence{Id: "s1", Name: "ORD_SEQ"}
+
+	srcTable := schema.Table{
+		Name:        "ORDERS",
+		Id:          "t1",
+		ColIds:      []string{"c1"},
+		PrimaryKeys: []schema.Key{{ColId: "c1", Order: 1}},
+		ColDefs: map[string]schema.Column{
+			"c1": {
+				Name:    "ID",
+				Id:      "c1",
+				NotNull: true,
+				Type:    schema.Type{Name: "NUMBER"},
+				AutoGen: ddl.AutoGenCol{Name: "ORD_SEQ", GenerationType: constants.SEQUENCE},
+			},
+		},
+	}
+	conv.SrcSchema["t1"] = srcTable
+
+	mockToddl := new(MockToDdl)
+	mockToddl.On("ToSpannerType", mock.Anything, "", schema.Type{Name: "NUMBER"}, true).Return(ddl.Type{Name: ddl.Numeric}, []internal.SchemaIssue(nil))
+
+	ss := SchemaToSpannerImpl{}
+	assert.NoError(t, ss.SchemaToSpannerDDL(conv, mockToddl, internal.AdditionalSchemaAttributes{}))
+
+	// Sequence AutoGen must NOT be attached to a NUMERIC column; instead DefaultValue
+	// and SequenceHotspot are emitted cleanly.
+	assert.Equal(t, ddl.AutoGenCol{}, conv.SpSchema["t1"].ColDefs["c1"].AutoGen)
+	assert.Equal(t, "ORD_SEQ", conv.SrcSchema["t1"].ColDefs["c1"].UnmigratedSequence)
+	assert.Contains(t, conv.SchemaIssues["t1"].ColumnLevelIssues["c1"], internal.DefaultValue)
+	assert.Contains(t, conv.SchemaIssues["t1"].ColumnLevelIssues["c1"], internal.SequenceHotspot)
+}

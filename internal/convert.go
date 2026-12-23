@@ -223,6 +223,8 @@ const (
 	CollationNotMigrated
 	MaskingNotMigrated
 	TemporalTableNotMigrated
+	SequenceHotspot
+	RowDeletionPolicySuggestion
 )
 
 const (
