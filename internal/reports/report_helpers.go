@@ -437,6 +437,14 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 				}
 				l = append(l, toAppend)
 			}
+			if hasSchemaIssue(tableLevelIssues, internal.TemporalTableNotMigrated) {
+				if description, ok := describeTemporalTable(conv, tableId); ok {
+					l = append(l, Issue{
+						Category:    IssueDB[internal.TemporalTableNotMigrated].Category,
+						Description: fmt.Sprintf("Table '%s': %s", conv.SpSchema[tableId].Name, description),
+					})
+				}
+			}
 			if conv.SpDialect == constants.DIALECT_POSTGRESQL && hasSchemaIssue(tableLevelIssues, internal.NumericIndexNotSupported) {
 				l = append(l, skippedPGNumericIndexIssues(conv, tableId)...)
 			}
@@ -524,8 +532,11 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 				if IssueDB[i].Severity == p.severity && IssueDB[i].batch {
 					srcColType, spColType := colTypes(colId)
 					col := batchedCol{name: colName, srcType: srcColType, spType: spColType}
-					if i == internal.CollationNotMigrated {
+					switch i {
+					case internal.CollationNotMigrated:
 						col.detail = srcSchema.ColDefs[colId].Collation
+					case internal.MaskingNotMigrated:
+						col.detail = srcSchema.ColDefs[colId].MaskingFunction
 					}
 					batchedCols[i] = append(batchedCols[i], col)
 				}
@@ -604,6 +615,12 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
 						Description: fmt.Sprintf("Table '%s': The source collation of %s is not migrated. %s", conv.SpSchema[tableId].Name, describeBatchedCols(batchedCols[i], false), IssueDB[i].Brief),
+					}
+					l = append(l, toAppend)
+				case internal.MaskingNotMigrated:
+					toAppend := Issue{
+						Category:    IssueDB[i].Category,
+						Description: fmt.Sprintf("Table '%s': The dynamic data masking of %s is not migrated. %s", conv.SpSchema[tableId].Name, describeBatchedCols(batchedCols[i], false), IssueDB[i].Brief),
 					}
 					l = append(l, toAppend)
 				case internal.SequenceCreated:
@@ -1016,6 +1033,10 @@ var IssueDB = map[internal.SchemaIssue]struct {
 		CategoryDescription: "Disabled, not validated or unusable source database objects were skipped"},
 	internal.CollationNotMigrated: {Brief: "Spanner has no column collation and compares and sorts strings by their bytes, so comparisons, sorting and case or accent matching can differ from the source", Severity: warning, batch: true, Category: "COLLATION_NOT_MIGRATED",
 		CategoryDescription: "Source column collation was not migrated"},
+	internal.MaskingNotMigrated: {Brief: "Spanner has no column masking, so users who saw only masked values in the source can read the stored values. Protect masked columns another way, e.g. with fine-grained access control", Severity: warning, batch: true, Category: "MASKING_NOT_MIGRATED",
+		CategoryDescription: "Source dynamic data masking was not migrated"},
+	internal.TemporalTableNotMigrated: {Brief: "Spanner has no temporal tables", Severity: warning, Category: "TEMPORAL_TABLE_NOT_MIGRATED",
+		CategoryDescription: "Source temporal table period and system versioning were not migrated"},
 	internal.PGBytesLengthNotSupported: {Brief: "Spanner PostgreSQL bytea has no length, so the source length limit is not enforced", Severity: warning, Category: "PG_BYTES_LENGTH_NOT_SUPPORTED"},
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",
@@ -1046,7 +1067,7 @@ func countActionableIssues(issues []internal.SchemaIssue) int64 {
 		// Notes and warnings about skipped disabled/unusable source objects are
 		// informational and do not leave broken Spanner schema state.
 		// A truncated primary key is counted as a warning instead.
-		if IssueDB[issue].Severity == note || issue == internal.DisabledObjectSkipped || issue == internal.PrimaryKeyTruncated {
+		if IssueDB[issue].Severity == note || issue == internal.DisabledObjectSkipped || issue == internal.TemporalTableNotMigrated || issue == internal.PrimaryKeyTruncated {
 			continue
 		}
 		count++
@@ -1064,6 +1085,53 @@ var tableIssueDescribers = map[internal.SchemaIssue]tableIssueDescriber{
 	internal.InheritedTable:      describeInheritedTable,
 	internal.NonPublicSchemaRef:  describeNonPublicSchemaRef,
 	internal.PrimaryKeyTruncated: describePrimaryKeyTruncated,
+}
+
+// describeTemporalTable describes the temporal behavior of the table that is
+// not migrated: its period and, for a SQL Server system-versioned table, the
+// link to its history table, or for a history table, the table it belongs to.
+func describeTemporalTable(conv *internal.Conv, tableId string) (string, bool) {
+	t := conv.SrcSchema[tableId].Temporal
+	if t == nil {
+		return "", false
+	}
+	srcCols := map[string]bool{}
+	for _, c := range conv.SrcSchema[tableId].ColDefs {
+		srcCols[c.Name] = true
+	}
+	var parts []string
+	for _, p := range t.Periods {
+		period := fmt.Sprintf("The temporal period '%s'", p.Name)
+		if p.StartColumn != "" && p.EndColumn != "" {
+			period = fmt.Sprintf("%s ('%s', '%s')", period, p.StartColumn, p.EndColumn)
+		}
+		if t.HistoryTable != "" {
+			period = fmt.Sprintf("%s and system versioning with history table '%s' are not migrated: ", period, t.HistoryTable)
+		} else {
+			period += " is not migrated: "
+		}
+		// Period columns can be hidden in the source (SQL Server HIDDEN,
+		// Oracle PERIOD FOR without a column list). Hidden columns are not
+		// read, so they are not migrated.
+		if !srcCols[p.StartColumn] || !srcCols[p.EndColumn] {
+			period += "its start and end columns are hidden columns of the source table, so they and their values are not migrated"
+		} else {
+			period += "the period columns are plain columns that Spanner does not maintain"
+		}
+		if t.HistoryTable != "" {
+			period += ", and old rows are not copied to the history table"
+		} else {
+			period += ", and queries by period are not supported"
+		}
+		parts = append(parts, period)
+	}
+	if t.HistoryOf != "" {
+		parts = append(parts, fmt.Sprintf("This is the history table of system-versioned table '%s'. It is migrated as a plain table with no link to that table, and Spanner does not add old rows to it", t.HistoryOf))
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.Join(parts, ". ") + ". " + IssueDB[internal.TemporalTableNotMigrated].Brief, true
 }
 
 // buildDroppedDependentIssues renders one warning per index or foreign key of
@@ -1194,7 +1262,13 @@ func AnalyzeCols(conv *internal.Conv, tableId string) (map[string][]internal.Sch
 		}
 	}
 	warnings += int64(len(warningBatcher))
-	return m, int64(len(srcSchema.ColDefs)), warnings
+	// A temporal table warning is about the table, not a column; count it
+	// once so that the table is not rated as mapped cleanly.
+	cols := int64(len(srcSchema.ColDefs))
+	if hasSchemaIssue(conv.SchemaIssues[tableId].TableLevelIssues, internal.TemporalTableNotMigrated) && warnings < cols {
+		warnings++
+	}
+	return m, cols, warnings
 }
 
 // rateSchema returns an string summarizing the quality of source DB

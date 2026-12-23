@@ -1114,3 +1114,40 @@ func TestGenerateSrcSchemaISJSONPreservesColumnType(t *testing.T) {
 	spTypePG, _ := toddl.ToSpannerType(conv, "", payloadCol.Type, false)
 	assert.Equal(t, ddl.String, spTypePG.Name)
 }
+
+// TestGetTemporalTables checks that a PERIOD FOR period is read from its
+// hidden column and the check constraint Oracle creates for it, that every
+// period of a table with several is read, and that a hidden column with
+// another check constraint is not taken as a period.
+func TestGetTemporalTables(t *testing.T) {
+	db := mkMockDB(t, []mockSpec{{
+		query: `FROM all_tab_cols c\s+INNER JOIN all_constraints k`,
+		args:  []driver.Value{"TEST"},
+		cols:  []string{"table_name", "column_name", "constraint_name", "search_condition"},
+		rows: [][]driver.Value{
+			{"CONTRACTS", "VALID_TIME", "SYS_C007345", `"ID" IS NOT NULL`},
+			{"CONTRACTS", "VALID_TIME", "VALID_TIMEF425B0", "(VALID_FROM < VALID_TO) and (VALID_TIME > 0)"},
+			{"CONTRACTS", "VALID_TIME", "BOOKED_TIMEF8DEC2", "BOOKED_TIME_START < BOOKED_TIME_END"},
+			// A period declared without columns: Oracle adds hidden
+			// BOOKED_TIME_START and BOOKED_TIME_END columns.
+			{"CONTRACTS", "BOOKED_TIME", "VALID_TIMEF425B0", "(VALID_FROM < VALID_TO) and (VALID_TIME > 0)"},
+			{"CONTRACTS", "BOOKED_TIME", "BOOKED_TIMEF8DEC2", "BOOKED_TIME_START < BOOKED_TIME_END"},
+			{"ORDERS", "SYS_NC00004$", "ORDERS_RANGE", "LO < HI"},
+			// Parenthesized form of a column-less period's check constraint.
+			{"SHIFTS", "WORK_TIME", "WORK_TIME1B2C3D", "(WORK_TIME_START < WORK_TIME_END)"},
+			{"ORDERS", "SYS_NC00005$", "ORDERS_CK", "(A < B) and (C > 0)"},
+		},
+	}})
+	isi := InfoSchemaImpl{Db: db, DbName: "test"}
+	got, err := isi.GetTemporalTables()
+	assert.Nil(t, err)
+	assert.Equal(t, map[string]schema.TemporalTable{
+		"test.CONTRACTS": {Periods: []schema.TemporalPeriod{
+			{Name: "VALID_TIME", StartColumn: "VALID_FROM", EndColumn: "VALID_TO", CheckConstraint: "VALID_TIMEF425B0"},
+			{Name: "BOOKED_TIME", StartColumn: "BOOKED_TIME_START", EndColumn: "BOOKED_TIME_END", CheckConstraint: "BOOKED_TIMEF8DEC2"},
+		}},
+		"test.SHIFTS": {Periods: []schema.TemporalPeriod{
+			{Name: "WORK_TIME", StartColumn: "WORK_TIME_START", EndColumn: "WORK_TIME_END", CheckConstraint: "WORK_TIME1B2C3D"},
+		}},
+	}, got)
+}
