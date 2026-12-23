@@ -7,9 +7,9 @@ description: This skill provides comprehensive architectural instructions for ag
 **Description:** This skill provides comprehensive, step-by-step instructions for an agent or LLM to implement end-to-end support for a new database engine in the Spanner Migration Tool.
 
 ## Overview
-Adding a new database requires two main phases:
-1. **Backend Engine**: Implementing schema extraction, expression normalization, data-type translation, warnings, and (when in scope) data migration to Cloud Spanner.
-2. **End-to-End Integration**: Wiring the new engine into SMT's connection profiles, API routes, telemetry, protobuf state, Angular UI, sharding (when in scope), and documentation.
+Adding a new database requires two main phases (SMT focuses strictly on **schema migration**; data migration is out of scope in SMT and handled by separate data migration pipelines):
+1. **Backend Engine**: Implementing schema extraction, expression normalization, data-type translation, and schema warnings to Cloud Spanner.
+2. **End-to-End Integration**: Wiring the new engine into SMT's connection profiles, API routes, telemetry, protobuf state, Angular UI, sharded schema migration (when marked `Supported` in the user's Feature Mapping Matrix), and documentation.
 
 > [!TIP]
 > **Incremental Validation (Fail Fast)**: Always run `go build ./...` and `go test -count=1 ./...` incrementally after implementing new components, rather than waiting for Phase 3. Always pass `-count=1` to avoid stale cached test results, and catch test panics (like forgetting `flag.Parse()` before `testing.Short()`) early.
@@ -23,9 +23,10 @@ Adding a new database requires two main phases:
 
 **Analyze input files & confirm scope**:
 1. Read the Data-Type Mapping Matrix (including all **precision/scale-tiered rows** and factual semantic/range-loss notes across GoogleSQL and PostgreSQL dialects) and the Feature Mapping Matrix.
-2. Confirm from the Feature Matrix (or clarify with the user if unspecified):
-   - **Data-Migration Scope:** `Schema-Only` vs `Schema & Data`.
-   - **Sharding Support:** `Unsupported`, `Schema-Only`, or `Schema & Data`.
+2. Confirm scope directly from the user-provided Feature Mapping Matrix (ask the user if either row is omitted):
+   - **Sharding Support:** Read the `Sharded Migration Support` row (`Supported` vs `Unsupported` for sharded **schema** migration; default to `Unsupported` unless explicitly marked supported).
+   - **Supported Source Versions:** Read the `Supported Source Versions` row (oldest through newest) so system-catalog queries work across every target version.
+   - *(Data migration is out of scope in SMT and is handled by separate data migration pipelines.)*
 
 **Sample Structures and Header Validation**: You **MUST** strictly validate that the column headers in the user's provided matrices identically match the structural header layouts found in the official SMT samples. If the user's matrices are missing required columns (e.g., missing specific PostgreSQL edge-case columns), halt and require the user to fix their inputs using these templates:
 * **Data-Type Mapping Matrix Sample**: `.agents/skills/source_research_helper/sampleOutput/mysql_datatype_mapping_matrix.csv`
@@ -72,10 +73,7 @@ Create `sources/<database>/` and implement either `common.StandardInfoSchema` (p
      - **Critical GoogleSQL quoting rule:** GoogleSQL parses double-quoted `"col"` as a **string literal**, not an identifier (which can fool `DDLVerifier` as a constant truthy expression and then fail Spanner `CreateDatabase`). Translate/strip source identifier delimiters appropriately for GoogleSQL while preserving quoted identifiers in PostgreSQL, without corrupting text inside string literals.
      - Normalize string-literal escaping (GoogleSQL backslash escaping vs PostgreSQL doubled single-quote escaping), avoid redundant outer parentheses, treat `DEFAULT NULL` as no default, translate current-time functions (with parens in GoogleSQL, without parens in PostgreSQL) and boolean defaults (`FALSE`/`TRUE` for PostgreSQL `BOOL`), handle date-to-timestamp default casts, and quote case-sensitive sequence names inside PostgreSQL `NEXTVAL` calls (e.g., `NEXTVAL('"MixedCase"')`).
    - Do not wrap valid SQL arithmetic/function default expressions in quotes; let `DDLVerifier` drop unsupported expressions with the standard warning.
-5. **Data Extraction (`data.go` / `GetRowsFromTable` — when `Schema & Data` is in scope)**:
-   - Implement `GetRowCount`, `GetRowsFromTable`, and `ProcessData`.
-   - Skip `GeneratedColumn.IsPresent` columns when building Spanner write mutations (Spanner rejects writes into generated columns).
-   - Wrap spatial, binary, high-precision numeric/float, or large document/LOB types cleanly in `SELECT` queries so driver reads do not lose precision (e.g., via `float64`), truncate at small fixed buffer sizes, or corrupt raw fixed-width byte values. Guard against turning literal `'NULL'` text into SQL `NULL` or numeric `0` into `NaN`.
+5. **Interface Compliance Stubs (`GetRowCount`, `GetRowsFromTable`, `ProcessData`)**: Data migration is out of scope in SMT (handled by separate data migration pipelines), so implement only the minimal stubs required to satisfy the `common.InfoSchema` interface without building full data-conversion pipelines.
 
 ### Step 2: Implement the Assessment Engine Reader (`assessment/sources/<database>/infoschema.go`)
 Implement `assessment/sources/common.go` (`InfoSchema`) to extract `Views`, `Stored Procedures`, `Functions`, and `Triggers` into SMT's assessment structs. Verify `assessment/collectors/infoschema_collector.go` passes the right target schema/owner identifier (not a connection service/database alias when the two differ).
@@ -115,7 +113,7 @@ Open `internal/mapping.go`. If your source cannot extract FK `ON DELETE` or `ON 
 ### Step 7: Core Web APIs, Conversion & Telemetry
 1. **Telemetry (`common/metrics/metrics.go`)**: Add your database to `getMigrationDataSourceDetails`.
 2. **Driver Registration (`conversion/get_info.go`)**: Import the Go driver and add a `case` to `GetInfoSchema`.
-3. **Conversion Engine (`conversion/conversion.go`, `conversion/conversion_helper.go`)**: Wire `SchemaConv`, `DataConv`, `ConnectionConfig` (explicit empty-string bypass for non-SQL HTTP sources), and `getDbNameFromSQLConnectionStr` (decoding credentials/names via `url.Parse`). Update `conversion/conversion_test.go` and `conversion/conversion_helper_test.go`.
+3. **Conversion Engine (`conversion/conversion.go`, `conversion/conversion_helper.go`)**: Wire `SchemaConv`, `ConnectionConfig` (explicit empty-string bypass for non-SQL HTTP sources), and `getDbNameFromSQLConnectionStr` (decoding credentials/names via `url.Parse`). Update `conversion/conversion_test.go` and `conversion/conversion_helper_test.go`.
 4. **Web Routing (`webv2/web.go`, `webv2/web_test.go`)**: Route `createDatabaseConnectionString` through `profiles.Get<DB>ConnectionStr(...)` and add unit tests.
 5. **Schema API & Strict `TypeMap` Parity (`webv2/api/schema.go`, `webv2/utilities/get_type.go`)**: Populate `<database>TypeMap` and `<database>DefaultTypeMap` in `initializeTypeMap()`. **CRITICAL**: Every distinct `srcType.Name` emitted by `infoschema.go` (including synthetic normalized aliases) MUST exist in `<database>TypeMap` and `<database>DefaultTypeMap`, and every listed alternative must have a matching `spType` branch in `toddl.go`.
 6. **Web Helpers (`webv2/helpers/helpers.go`, `helpers_test.go`)**: Add your database to `GetSourceDatabaseFromDriver`.
@@ -124,16 +122,14 @@ Open `internal/mapping.go`. If your source cannot extract FK `ON DELETE` or `ON 
 1. **`ui/src/app/app.constants.ts`**: Add your database to `SourceDbNames` and to **every applicable capability list**: `defaultAndSequenceSupportedDbs`, `generatedColSupportedDbs`, `identitySupportedDbs`, and `autoGenSupportedDbs`.
 2. **`ui/src/app/utils/utils.ts`**: Update `extractSourceDbName`.
 3. **`ui/src/app/components/load-session/load-session.component.ts`** & **`direct-connection/direct-connection.component.ts`**: Add to dropdowns and direct-connection form arrays. **Security rule:** Never persist database passwords in `localStorage`.
-4. **`ui/src/app/components/prepare-migration/prepare-migration.component.ts`**: Update `ngOnInit` conditions for `res.DatabaseType` (matching `Schema-Only` vs `Schema & Data` scope).
+4. **`ui/src/app/components/prepare-migration/prepare-migration.component.ts`**: Update `ngOnInit` conditions for `res.DatabaseType`, restricting the new source to `Schema` migration mode (data migration is out of scope in SMT).
 5. **`ui/src/app/components/home/home.component.html`**, **`object-detail/object-detail.component.ts`**, and **`add-new-column/add-new-column.component.ts`**: Update landing copy, conditional rendering, and auto-gen lists.
 6. **Frontend Unit & E2E Tests**: Update `.spec.ts` files (Angular Vitest runner `@angular/build:unit-test`) and Cypress E2E tests (`ui/cypress/e2e/spec.cy.ts`).
 
-### Step 9: Sharding Support (Conditional — Only if Supported by Feature Matrix)
-If sharded migration is **`Schema-Only`** or **`Schema & Data`** for this source, wire sharding end-to-end:
+### Step 9: Sharded Schema Migration Support (Conditional — Defined by Feature Matrix)
+Only implement this step if the user's Feature Mapping Matrix explicitly marks **`Sharded Migration Support`** as **`Supported`** (otherwise leave sharding disabled for the new driver):
 1. **Profile & Shard Discovery**: Add the driver to `NewSourceProfileConfig` and `ToLegacyDriver` (`profiles/source_profile.go`), include any source-specific connection fields (e.g., optional `Schema`) in `DirectConnectionConfig`, and add the driver's dispatch `case` in `getInfoSchemaForShard` (`conversion/get_info.go`).
-2. **Sharded Data Mode vs Explicit Guard**:
-   - *If `Schema-Only` sharding:* explicitly reject sharded data migration with a clear error pointing users to Schema mode across `cmd/data.go`, `cmd/schema_and_data.go`, `conversion/data_from_database.go` (`dataFromDatabaseForBulkMigration`), `webv2/web.go` (`POST /Migrate` and `POST /SetShardsSourceDBDetailsForBulk`), and `ui/src/app/components/prepare-migration/prepare-migration.component.ts`.
-   - *If `Schema & Data` sharding:* allow the driver across those 5 locations and populate `migration_shard_id` from `additionalAttributes.ShardId` inside `ProcessData`.
+2. **Sharded Data Guards**: Because data migration is out of scope in SMT, ensure sharded data migration remains explicitly rejected with a clear error pointing users to Schema mode across `cmd/data.go`, `cmd/schema_and_data.go`, `conversion/data_from_database.go` (`dataFromDatabaseForBulkMigration`), `webv2/web.go` (`POST /Migrate` and `POST /SetShardsSourceDBDetailsForBulk`), and `ui/src/app/components/prepare-migration/prepare-migration.component.ts`.
 3. **Web Session, UI & Docs**: Allow `IsSharded` in `/connect` (`webv2/web.go`), preserve the connection database/service name (`SourceDBConnDetails.Database`) vs schema owner when building direct-connect and sharded source profiles (`getSourceProfileStringForShardedMigrations`), propagate `IsSharded` on session load/resume (`webv2/session/`), show the Sharded Migration selector in `direct-connection.component.{html,ts}` (resetting `isSharded` on engine switch/refresh), update `docs/ui/connect-source.md` & `docs/ui/schema-conv/sharded-migration.md`, and add Go + Angular sharding unit tests.
 
 ### Step 10: Dynamic Future-Proof Search (Hybrid Approach)
@@ -159,5 +155,5 @@ Stop writing tautological tests that mirror broken code. Verify all behavior dyn
 ### Step 12: Compile, Document, and Handoff
 1. **Compile & Vet**: Run `go build ./...`, `go vet ./...`, and `go test -count=1 ./...`.
 2. **Data-Types Documentation**: Create `docs/data-types/<database>.md` (following existing files in `docs/data-types/` as template) documenting dual-dialect type mappings (including precision/scale tiers), warnings, keys/constraints/indexes/defaults/identity/computed-column behavior, and known limitations, and list the source in `docs/data-types/schema.md`.
-3. **Report**: Create `[database]_implementation_report.md` with clickable file links, the implemented Type Mapping Matrix (Source Type & Precision/Scale Tier -> GoogleSQL / PostgreSQL Spanner Type -> Warnings), and declared Data-Migration and Sharding scopes.
+3. **Report**: Create `[database]_implementation_report.md` with clickable file links, the implemented Type Mapping Matrix (Source Type & Precision/Scale Tier -> GoogleSQL / PostgreSQL Spanner Type -> Warnings), Supported Source Versions, and Sharding scope (`Supported` / `Unsupported`).
 4. **Independent Testing Handoff**: Explicitly instruct the user to run a new agent with `add-source-e2e-integ-test-smt` to build Integration Tests and perform live QA E2E validation.

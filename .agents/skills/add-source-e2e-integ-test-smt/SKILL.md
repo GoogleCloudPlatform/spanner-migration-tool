@@ -11,10 +11,10 @@ description: Skill for independently generating Integration Tests and performing
 ### 1.1 Required Input Files & Scope
 **CRITICAL HALT RULE**: Before writing any tests, check if the user provided ALL of the following: a data-type mapping matrix file, a feature support matrix file, and a testing environment setup path (e.g., `testing_execution.env`). If the user did *not* provide these files and test credentials, you **must STOP execution immediately** and politely ask the user to provide them before proceeding. These files act as your Absolute Ground Truth for assertions.
 
-From the Feature Mapping Matrix (or user input), confirm before designing tests:
-- **Data-Migration Scope:** `Schema-Only` vs `Schema & Data` (skip data-row write assertions for schema-only sources, while still testing full Spanner DDL creation and reports in both dialects).
-- **Sharding Support:** `Unsupported`, `Schema-Only`, or `Schema & Data`.
-- **Supported Server Versions in CI:** Identify the oldest and newest engine versions targeted in CI so catalog-view compatibility is verified across versions.
+From the user-provided Feature Mapping Matrix (ask the user if omitted), confirm before designing tests:
+- **Migration Scope:** SMT tests **schema migration only** (`schema` subcommand; `schema-and-data` / data migration in SMT is out of scope and being deprecated in favor of separate data migration pipelines).
+- **Sharding Support:** Read the `Sharded Migration Support` row (`Supported` vs `Unsupported` for sharded schema migration).
+- **Supported Source Versions:** Read the `Supported Source Versions` row (oldest through newest target versions) from the user's Feature Mapping Matrix so catalog-view compatibility is verified across those versions.
 
 ### 1.2 Execution Configuration
 If the user provided a `testing_execution.env` file in the workspace, it typically contains the following schema:
@@ -34,7 +34,7 @@ You MUST load these variables and route any physical server commands (compilatio
 
 ### Step 1: Implement Permanent Backend Integration Tests (`testing/<database>/integration_test.go`)
 Write a comprehensive suite of integration tests inside `testing/<database>/integration_test.go` (and seed SQL fixture under `test_data/`) achieving parity with existing database ITs in `testing/`:
-1. **Dual-Dialect Real Spanner Execution (Mandatory):** Execute CLI `schema` (and `schema-and-data` when `Schema & Data` is in scope) against **real Cloud Spanner or Spanner Omni** in **both `google_standard_sql` AND `postgresql`** dialects. Never stop at `-dry-run` or `/convert/infoschema`—DDL issues (composite FK ordering, dialect identifier/string quoting in expressions, case-sensitive sequence defaults, case collisions, invalid identity column types) often surface only when Spanner executes `CreateDatabase`.
+1. **Dual-Dialect Real Spanner Execution (Mandatory):** Execute CLI `schema` against **real Cloud Spanner or Spanner Omni** in **both `google_standard_sql` AND `postgresql`** dialects. Never stop at `-dry-run` or `/convert/infoschema`—DDL issues (composite FK ordering, dialect identifier/string quoting in expressions, case-sensitive sequence defaults, case collisions, invalid identity column types) often surface only when Spanner executes `CreateDatabase`.
 2. **Safe Cleanup Hygiene:** Always register `defer DropDatabase(...)` (ignoring `codes.NotFound`) **before** calling `common.RunCommand` so a failure after `CreateDatabase` does not leak test databases.
 3. **Live Spanner Schema & Precision/Scale Assertions:** Query `GetDatabaseDdl` and `INFORMATION_SCHEMA.{TABLES,COLUMNS,INDEXES,INDEX_COLUMNS,TABLE_CONSTRAINTS}` on the created Spanner database to assert:
    - Every precision/scale tier and length rule from the Data-Type Matrix resolves to the exact expected Spanner type and bound (scaled numerics across `INT64` vs `NUMERIC` vs overflow tiers, bounded vs unbounded character/binary types, fixed-byte types, temporal types, and unsupported-type fallbacks).
@@ -44,11 +44,10 @@ Write a comprehensive suite of integration tests inside `testing/<database>/inte
    - Zero unintended `Unexpected Conditions` (only intentionally skipped unsupported index/feature entries).
    - Every lossy/overflow/widening/timezone/collation/identity-option/disabled-object warning expected by the matrices fires.
    - **No spurious warnings** degrade clean tables (e.g., unbounded string types must not emit overflow warnings).
-5. **Data Round-Trip Assertions (when `Schema & Data` is in scope):** Verify row counts and boundary/edge-case values from the Data-Type Matrix—including literal string `'NULL'`, numeric/float `0`, high-precision decimals/floats, large >4KB document/LOB payloads, fixed raw byte arrays, and tables containing generated columns.
 
 ### Step 2: Global Regression & Multi-Version Testing
 1. **Backend Integration Regressions:** Run `go test -count=1 ./testing/...` (always `-count=1` to disable Go test caching) to guarantee pre-existing sources did not regress.
-2. **Server-Version Compatibility Check:** If CI runs an older engine version than your dev database, verify schema extraction succeeds on that version too so version-dependent catalog views do not break CI.
+2. **Server-Version Compatibility Check:** Verify schema extraction against the supported source versions specified in the user's Feature Mapping Matrix (especially the oldest supported version if different from your primary test container) so version-dependent catalog views do not fail.
 3. **UI Unit & E2E Regressions:** Run Angular Vitest unit tests (`npm test`) and Cypress regression suites (`npm run cypress:run`) inside `ui/`.
 
 ---
@@ -66,7 +65,7 @@ Automated ITs exercise only the CLI path, so you must also run adversarial full-
 Connect directly to the target database and populate an adversarial test schema covering **every applicable category below** for the target engine:
 1. **Credentials & Multi-Schema Edge Cases:**
    - Logins whose username and password contain special characters (`space`, `#`, `$`, `+`, `@`) tested on **both CLI and Web UI `/connect`**.
-   - Explicit schema owner (when supported), multi-schema tables, table names containing `.`, and case-colliding column names (both source-quoted case clashes and post-sanitization case clashes).
+   - **Only when supported by the source database:** explicit schema owner, multi-schema tables, table names containing special characters such as `.`, and source-quoted case-colliding column names (in addition to post-sanitization case-colliding column names).
 2. **All Data Types & Precision/Scale Tiers:**
    - Every row, alias, boundary value, and precision/scale tier from the Data-Type Mapping Matrix: integer-fitting scaled numerics, within-GoogleSQL-`NUMERIC` scaled numerics, beyond-GoogleSQL-`NUMERIC` & unconstrained numerics, parameterized floats across 53-bit precision boundaries, bounded & unbounded character types (including multibyte UTF-8 at max length), bounded/fixed/unbounded binary & LOB types, timezone-naive & timezone-aware temporal types, intervals/durations, JSON/XML, and proprietary/unsupported types.
 3. **Constraints & Indexes:**
@@ -76,13 +75,13 @@ Connect directly to the target database and populate an adversarial test schema 
    - Column `DEFAULT`s: literals, `DEFAULT NULL`, current-time functions, arithmetic/function expressions, boolean defaults, and sequence-backed defaults (including a **mixed-case sequence name** tested in PostgreSQL dialect).
    - Generated/virtual/computed columns, `CHECK` constraints with quoted identifiers, escaped quotes, compound `IS NOT NULL` predicates, and disabled `CHECK` constraints.
    - Identity columns with non-default start/increment options and non-integer identity columns (if the engine allows them), non-default non-binary column collations, hidden/system/unused columns, and engine-internal/temporary tables.
-5. **Sharding Scenarios (if supported by the Feature Matrix):**
-   - Run sharded CLI schema migration with a `config=` JSON file and verify `migration_shard_id` is added to migrated tables.
-   - Verify sharded data migration either succeeds end-to-end (for `Schema & Data` sharding) **or** is cleanly rejected with an actionable error across CLI (`data`, `schema-and-data`) and Web API (`POST /Migrate`, `POST /SetShardsSourceDBDetailsForBulk`) for `Schema-Only` sharding.
+5. **Sharding Scenarios (only when `Sharded Migration Support` is `Supported` in the Feature Matrix):**
+   - Run sharded CLI `schema` migration with a `config=` JSON file and verify `migration_shard_id` is added to migrated tables.
+   - Verify sharded data migration is cleanly rejected with an actionable error across CLI (`data`, `schema-and-data`) and Web API (`POST /Migrate`, `POST /SetShardsSourceDBDetailsForBulk`).
 
 ### Step 5: End-to-End CLI + Web UI Execution
 Execute and verify across **both GoogleSQL and PostgreSQL dialects**:
-1. **CLI Execution:** Run `schema` (and `schema-and-data` if in scope) against Spanner/Omni and verify `GetDatabaseDdl`, `INFORMATION_SCHEMA`, `.report.txt`, and `.structured_report.json`.
+1. **CLI Execution:** Run `schema` against Spanner/Omni and verify `GetDatabaseDdl`, `INFORMATION_SCHEMA`, `.report.txt`, and `.structured_report.json`.
 2. **Web UI / API Verification:**
    - **If you possess UI rendering capabilities (browser tools):** Navigate to the Angular UI, complete Direct Connection (including special-character credentials and Sharded toggle if supported), inspect the Schema Conversion workspace, verify type override dropdowns populate for **every** source type (catching missing `TypeMap` entries), verify capability controls (identity/default/generated-column) render, verify session save/load preserves `IsSharded`, and trigger schema migration to Spanner.
    - **If you DO NOT possess UI rendering capabilities:** Programmatically simulate the exact Angular flow via `curl` against `/connect`, `/convert/infoschema`, `/typemaps` (verifying every source type in the test DB has an entry), `/GetConversionRate`, `/session/save` & `/session/load`, and `/Migrate`—asserting strict `200 OK` on valid requests and expected `400` on invalid sharded-data requests.

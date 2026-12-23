@@ -150,7 +150,8 @@ However, **you are NOT restricted to only these categories.** You must research 
    - Default Value Expressions (literals, `NULL`, current-time functions, boolean defaults, sequence defaults) & Generated / Virtual / Computed Columns (`STORED`/`VIRTUAL`).
    - Column Collations (default vs non-default, binary vs non-binary), Dynamic Data Masking, Temporal Tables / System Versioning, Table & Column Comments / Metadata Descriptions.
    - Multi-Schema & Schema-Owner Separation (whether the login user can differ from the target schema owner, and how special-character or dotted identifiers behave).
-   - **Sharded Migration Support:** Explicitly evaluate whether sharded migration is in scope for this source (`Unsupported`, `Schema-Only`, or `Schema & Data`).
+   - **Supported Source Versions:** Explicitly document the target source database versions to support (oldest through newest) so downstream implementation and testing skills know which system-catalog versions must be handled and verified.
+   - **Sharded Migration Support:** Explicitly evaluate whether sharded schema migration in SMT is in scope for this source (`Supported` or `Unsupported`; data migration is handled outside SMT in data migration pipelines).
    - Time Travel/Flashback, Change Data Capture (CDC), Object-Relational Collections.
 5. **Identity**:
    - Standalone Sequences (including sequence-backed column defaults and case-sensitivity / quoting rules).
