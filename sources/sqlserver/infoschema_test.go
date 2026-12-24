@@ -1469,3 +1469,48 @@ func TestProcessSchema_ForeignKeyActionsDisabledObjectsAndCheckRename(t *testing
 	}
 	assert.Contains(t, rep.NameChanges, reports.NameChange{NameChangeType: "CheckConstraint", SourceTable: "child", OldName: "ck qté", NewName: spCheckName})
 }
+
+// TestGetTemporalTables checks that a system-versioned table is read with its
+// period and history table, its history table with the table it belongs to,
+// and a table with a period but system versioning off with its period.
+func TestGetTemporalTables(t *testing.T) {
+	db := mkMockDB(t, []mockSpec{{
+		query: `FROM sys.tables AS t\s+LEFT JOIN sys.periods`,
+		cols:  []string{"schema", "name", "temporal_type", "period", "start", "end", "hist_schema", "hist_name", "ver_schema", "ver_name"},
+		rows: [][]driver.Value{
+			{"dbo", "contracts", int64(2), "SYSTEM_TIME", "valid_from", "valid_to", "dbo", "contracts_history", nil, nil},
+			{"dbo", "contracts_history", int64(1), nil, nil, nil, nil, nil, "dbo", "contracts"},
+			// A period with system versioning off is still maintained by SQL Server.
+			{"dbo", "prices", int64(0), "SYSTEM_TIME", "row_start", "row_end", nil, nil, nil, nil},
+		},
+	}})
+	isi := InfoSchemaImpl{Db: db}
+	got, err := isi.GetTemporalTables()
+	assert.Nil(t, err)
+	assert.Equal(t, map[string]schema.TemporalTable{
+		"dbo.contracts":         {Periods: []schema.TemporalPeriod{{Name: "SYSTEM_TIME", StartColumn: "valid_from", EndColumn: "valid_to"}}, HistoryTable: "dbo.contracts_history"},
+		"dbo.contracts_history": {HistoryOf: "dbo.contracts"},
+		"dbo.prices":            {Periods: []schema.TemporalPeriod{{Name: "SYSTEM_TIME", StartColumn: "row_start", EndColumn: "row_end"}}},
+	}, got)
+}
+
+// TestGetMaskedColumns checks that masked columns are read with their masking
+// function.
+func TestGetMaskedColumns(t *testing.T) {
+	db := mkMockDB(t, []mockSpec{{
+		query: `FROM sys.masked_columns`,
+		cols:  []string{"schema", "table", "name", "masking_function"},
+		rows: [][]driver.Value{
+			{"dbo", "accounts", "secret", "default()"},
+			{"Purchasing", "Suppliers", "BankAccountCode", "partial(0, \"XXXX\", 0)"},
+			{"dbo", "accounts", "pin", nil},
+		},
+	}})
+	isi := InfoSchemaImpl{Db: db}
+	got, err := isi.GetMaskedColumns()
+	assert.Nil(t, err)
+	assert.Equal(t, map[string]map[string]string{
+		"dbo.accounts":         {"secret": "default()", "pin": "masked"},
+		"Purchasing.Suppliers": {"BankAccountCode": "partial(0, \"XXXX\", 0)"},
+	}, got)
+}

@@ -490,6 +490,9 @@ func convertTableColumnsAndPKs(conv *internal.Conv, toddl ToDdl, srcTable schema
 		if srcCol.Collation != "" {
 			issues = append(issues, internal.CollationNotMigrated)
 		}
+		if srcCol.MaskingFunction != "" {
+			issues = append(issues, internal.MaskingNotMigrated)
+		}
 		if srcCol.Ignored.AutoIncrement { // TODO(adibh) - check why this is not there in postgres
 			issues = append(issues, internal.AutoIncrement)
 		}
@@ -540,6 +543,9 @@ func convertTableColumnsAndPKs(conv *internal.Conv, toddl ToDdl, srcTable schema
 	}
 	for range srcTable.DisabledIndexes {
 		tableLevelIssues = append(tableLevelIssues, internal.DisabledObjectSkipped)
+	}
+	if srcTable.Temporal != nil {
+		tableLevelIssues = append(tableLevelIssues, internal.TemporalTableNotMigrated)
 	}
 	if conv.SchemaIssues == nil {
 		conv.SchemaIssues = make(map[string]internal.TableIssues)
