@@ -108,6 +108,9 @@ func ResumeSession(w http.ResponseWriter, r *http.Request) {
 	sessionState.Conv = convm.Conv
 	sessionState.Driver = convm.DatabaseType
 	sessionState.DbName = convm.DatabaseName
+	if convm.Conv != nil {
+		sessionState.IsSharded = convm.Conv.IsSharded
+	}
 	sessionState.SourceDBConnDetails = SourceDBConnDetails{
 		ConnectionType: helpers.SESSION_FILE_MODE,
 	}

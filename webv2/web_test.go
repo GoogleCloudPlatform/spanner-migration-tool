@@ -16,6 +16,7 @@ import (
 	cc "github.com/GoogleCloudPlatform/spanner-migration-tool/accessors/clients/cassandra"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/profiles"
 	helpers "github.com/GoogleCloudPlatform/spanner-migration-tool/webv2/helpers"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/webv2/session"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/webv2/types"
@@ -159,6 +160,7 @@ func TestSetSourceDBDetailsForDirectConnectCassandra(t *testing.T) {
 		assert.Equal(t, "test_keyspace", sessionState.DbName)
 		assert.Equal(t, mockMetadata, sessionState.KeyspaceMetadata)
 		assert.Equal(t, "127.0.0.1", sessionState.SourceDBConnDetails.Host)
+		assert.Equal(t, "test_keyspace", sessionState.SourceDBConnDetails.Database)
 		mockClient.AssertExpectations(t)
 	})
 
@@ -509,4 +511,210 @@ func TestUploadFile_ConfinedToUploadDir(t *testing.T) {
 			assert.Equal(t, "KEEP_ME", string(content))
 		})
 	}
+}
+
+func TestGetSourceProfileForShardedMigrations_OracleAndSQLServer(t *testing.T) {
+	origState := *session.GetSessionState()
+	defer func() {
+		*session.GetSessionState() = origState
+	}()
+
+	for _, tc := range []struct {
+		name         string
+		driver       string
+		dbName       string
+		connDatabase string
+		user         string
+		port         string
+	}{
+		{
+			name:         "sharded oracle schema-only preserves service name over username",
+			driver:       constants.ORACLE,
+			dbName:       "SHARD1_USER",
+			connDatabase: "XEPDB1",
+			user:         "SHARD1_USER",
+			port:         "1521",
+		},
+		{
+			name:         "sharded sqlserver schema-only",
+			driver:       constants.SQLSERVER,
+			dbName:       "Shard1DB",
+			connDatabase: "Shard1DB",
+			user:         "sa",
+			port:         "1433",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			t.Chdir(tmpDir)
+
+			sessionState := session.GetSessionState()
+			sessionState.Conv = internal.MakeConv()
+			sessionState.Driver = tc.driver
+			sessionState.DbName = tc.dbName
+			sessionState.Dialect = constants.DIALECT_GOOGLESQL
+			sessionState.IsSharded = true
+			sessionState.SpannerProjectId = "test-project"
+			sessionState.SpannerInstanceID = "test-instance"
+			sessionState.SourceDBConnDetails = session.SourceDBConnDetails{
+				Host:           "127.0.0.1",
+				Port:           tc.port,
+				User:           tc.user,
+				Password:       "secret",
+				Database:       tc.connDatabase,
+				ConnectionType: helpers.DIRECT_CONNECT_MODE,
+			}
+			sessionState.ShardedDbConnDetails = nil
+
+			details := types.MigrationDetails{
+				TargetDetails: types.TargetDetails{TargetDB: "test-spanner-db"},
+				IsSharded:     true,
+				MigrationType: constants.BULK_MIGRATION,
+				MigrationMode: helpers.SCHEMA_ONLY,
+			}
+
+			sourceProfileString, err := getSourceProfileStringForShardedMigrations(sessionState, details)
+			require.NoError(t, err)
+
+			source, err := helpers.GetSourceDatabaseFromDriver(sessionState.Driver)
+			require.NoError(t, err)
+
+			sourceProfile, err := profiles.NewSourceProfile(sourceProfileString, source, &profiles.NewSourceProfileImpl{})
+			require.NoError(t, err)
+			sourceProfile.Driver, err = sourceProfile.ToLegacyDriver(source)
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.driver, sourceProfile.Driver)
+			assert.Equal(t, profiles.SourceProfileType(profiles.SourceProfileTypeConfig), sourceProfile.Ty)
+			assert.Equal(t, constants.BULK_MIGRATION, sourceProfile.Config.ConfigType)
+			assert.Equal(t, tc.connDatabase, sourceProfile.Config.ShardConfigurationBulk.SchemaSource.DbName)
+		})
+	}
+}
+
+func TestShardedValidationRejectsUnsupportedDrivers(t *testing.T) {
+	origState := *session.GetSessionState()
+	defer func() {
+		*session.GetSessionState() = origState
+	}()
+
+	t.Run("databaseConnection rejects sharded postgres", func(t *testing.T) {
+		body, _ := json.Marshal(types.DriverConfig{
+			Driver:    constants.POSTGRES,
+			IsSharded: true,
+			Host:      "127.0.0.1",
+			Port:      "5432",
+			User:      "postgres",
+			Password:  "postgres",
+			Database:  "postgres",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/connect", bytes.NewReader(body))
+		rr := httptest.NewRecorder()
+		databaseConnection(rr, req)
+		assert.Equal(t, http.StatusBadRequest, rr.Code)
+		assert.Contains(t, rr.Body.String(), "MySQL, Oracle, and SQL Server")
+	})
+
+	t.Run("databaseConnection rejects sharded cassandra", func(t *testing.T) {
+		body, _ := json.Marshal(types.DriverConfig{
+			Driver:     constants.CASSANDRA,
+			IsSharded:  true,
+			Host:       "127.0.0.1",
+			Port:       "9042",
+			Database:   "ks",
+			DataCenter: "dc1",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/connect", bytes.NewReader(body))
+		rr := httptest.NewRecorder()
+		databaseConnection(rr, req)
+		assert.Equal(t, http.StatusBadRequest, rr.Code)
+		assert.Contains(t, rr.Body.String(), "MySQL, Oracle, and SQL Server")
+	})
+
+	t.Run("loadSession propagates IsSharded from session file", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Chdir(tmpDir)
+		uploadDir := constants.UPLOAD_FILE_DIR
+		require.NoError(t, os.MkdirAll(uploadDir, 0755))
+
+		shardedSessionJSON := `{"DatabaseType":"oracle","SpDialect":"google_standard_sql","IsSharded":true}`
+		require.NoError(t, os.WriteFile(filepath.Join(uploadDir, "sharded_session.json"), []byte(shardedSessionJSON), 0600))
+
+		session.GetSessionState().IsSharded = false
+		body, err := json.Marshal(session.SessionParams{Driver: constants.ORACLE, FilePath: "sharded_session.json"})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/convert/session", bytes.NewReader(body))
+		rr := httptest.NewRecorder()
+		loadSession(rr, req)
+
+		assert.Equal(t, http.StatusOK, rr.Code)
+		assert.True(t, session.GetSessionState().IsSharded)
+	})
+
+	t.Run("migrate rejects sharded data modes for oracle and sqlserver", func(t *testing.T) {
+		for _, driver := range []string{constants.ORACLE, constants.SQLSERVER} {
+			for _, mode := range []string{helpers.DATA_ONLY, "Schema And Data"} {
+				sessionState := session.GetSessionState()
+				sessionState.Conv = internal.MakeConv()
+				sessionState.Driver = driver
+				sessionState.IsSharded = true
+
+				body, _ := json.Marshal(types.MigrationDetails{
+					IsSharded:     true,
+					MigrationType: constants.BULK_MIGRATION,
+					MigrationMode: mode,
+				})
+				req := httptest.NewRequest(http.MethodPost, "/Migrate", bytes.NewReader(body))
+				rr := httptest.NewRecorder()
+				migrate(rr, req)
+				assert.Equal(t, http.StatusBadRequest, rr.Code, "driver=%s mode=%s", driver, mode)
+				assert.Contains(t, rr.Body.String(), "sharded data migration is currently only supported for MySQL")
+			}
+		}
+	})
+
+	t.Run("setShardsSourceDBDetailsForBulk rejects non-mysql drivers", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			sessionDriver string
+			configDriver  string
+		}{
+			{name: "explicit oracle driver", sessionDriver: constants.ORACLE, configDriver: constants.ORACLE},
+			{name: "explicit sqlserver driver", sessionDriver: constants.SQLSERVER, configDriver: constants.SQLSERVER},
+			{name: "empty config driver falls back to session oracle driver", sessionDriver: constants.ORACLE, configDriver: ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				session.GetSessionState().Driver = tc.sessionDriver
+				body, _ := json.Marshal(types.DriverConfigs{
+					DbConfigs: []types.DriverConfig{
+						{Driver: tc.configDriver, Host: "127.0.0.1", Port: "1521", User: "u", Password: "p", Database: "XEPDB1", DataShardId: "s1"},
+					},
+				})
+				req := httptest.NewRequest(http.MethodPost, "/SetShardsSourceDBDetailsForBulk", bytes.NewReader(body))
+				rr := httptest.NewRecorder()
+				setShardsSourceDBDetailsForBulk(rr, req)
+				assert.Equal(t, http.StatusBadRequest, rr.Code)
+				assert.Contains(t, rr.Body.String(), "sharded data migration is currently only supported for MySQL")
+			})
+		}
+	})
+}
+
+func TestBuildDirectConnectSourceProfileString_NonShardedOracle(t *testing.T) {
+	conn := session.SourceDBConnDetails{
+		Host:     "127.0.0.1",
+		Port:     "1521",
+		User:     "APP_USER",
+		Password: "secret",
+		Database: "XEPDB1",
+	}
+	got := buildDirectConnectSourceProfileString(conn, "APP_USER")
+	assert.Contains(t, got, `"dbName=XEPDB1"`)
+	assert.Contains(t, got, `"user=APP_USER"`)
+
+	// Falls back to sessionState.DbName when Database is unset (e.g., legacy restored state).
+	conn.Database = ""
+	gotFallback := buildDirectConnectSourceProfileString(conn, "FALLBACK_DB")
+	assert.Contains(t, gotFallback, `"dbName=FALLBACK_DB"`)
 }
