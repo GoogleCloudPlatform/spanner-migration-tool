@@ -156,7 +156,7 @@ func getInfoSchema(db *sql.DB, sourceProfile profiles.SourceProfile) (common.Inf
 	case constants.ORACLE:
 		return oracle.InfoSchemaImpl{
 			Db:     db,
-			DbName: sourceProfile.Conn.Oracle.Db,
+			DbName: strings.ToUpper(sourceProfile.Conn.Oracle.GetSchema()),
 		}, nil
 	default:
 		return nil, fmt.Errorf("driver %s not supported", driver)

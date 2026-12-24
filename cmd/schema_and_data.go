@@ -30,6 +30,7 @@ import (
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/expressions_api"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/logger"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/profiles"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/proto/migration"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/spanner/writer"
 	"github.com/google/subcommands"
@@ -111,6 +112,10 @@ func (cmd *SchemaAndDataCmd) Execute(ctx context.Context, f *flag.FlagSet, _ ...
 	sourceProfile, targetProfile, ioHelper, dbName, err := PrepareMigrationPrerequisites(cmd.sourceProfile, cmd.targetProfile, cmd.source, cmd.dryRun)
 	if err != nil {
 		err = fmt.Errorf("error while preparing prerequisites for migration: %v", err)
+		return subcommands.ExitUsageError
+	}
+	if sourceProfile.Ty == profiles.SourceProfileTypeConfig && sourceProfile.Driver != constants.MYSQL {
+		err = fmt.Errorf("sharded data migration is currently only supported for MySQL databases, got %s; use the schema subcommand for sharded schema migration", sourceProfile.Driver)
 		return subcommands.ExitUsageError
 	}
 	if cmd.project == "" {
