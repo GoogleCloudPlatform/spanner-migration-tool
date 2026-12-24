@@ -222,6 +222,19 @@ The following defaults are not migrated: current-time functions on columns that 
 mapped to `TIMESTAMP` or `DATE` (for example `TIME` or `VARCHAR` columns), `NEWID()`, and
 sequence defaults (`NEXT VALUE FOR`).
 
+## Dynamic Data Masking
+
+Spanner has no column masking, so a `MASKED WITH` column is migrated as a plain column and the
+mask is not kept. The report names each masked column and its masking function, so that the
+column can be protected another way, for example with fine-grained access control.
+
+## Temporal Tables
+
+Spanner has no temporal tables. A system-versioned temporal table is migrated as a plain
+table: its `PERIOD FOR SYSTEM_TIME` columns become plain columns that Spanner does not
+maintain, and its history table is migrated as a separate plain table that Spanner does not add
+old rows to. The report names the period, its columns and the history table.
+
 ## Other SQL Server features
 
 SQL Server has many other features we haven't discussed, including sequences, triggers,

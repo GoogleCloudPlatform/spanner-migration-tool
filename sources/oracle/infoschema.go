@@ -560,6 +560,71 @@ func (isi InfoSchemaImpl) GetConstraintsBatch(conv *internal.Conv, tables []comm
 	return result, nil
 }
 
+// periodCheckReg matches the check constraint Oracle creates for a period
+// declared with its columns (PERIOD FOR p (start, end)):
+// "(START < END) and (P > 0)", where P is the hidden column Oracle adds for
+// the period.
+var periodCheckReg = regexp.MustCompile(`(?i)^\(\s*("[^"]+"|[^\s()<>"]+)\s*<\s*("[^"]+"|[^\s()<>"]+)\s*\)\s+and\s+\(\s*("[^"]+"|[^\s()<>"]+)\s*>\s*0\s*\)$`)
+
+// hiddenPeriodCheckReg matches the check constraint Oracle creates for a
+// period declared without columns (PERIOD FOR p): "P_START < P_END", on the
+// hidden columns Oracle adds for the period's start and end.
+var hiddenPeriodCheckReg = regexp.MustCompile(`^(?:\(\s*("[^"]+"|[^\s()<>"]+)\s*<\s*("[^"]+"|[^\s()<>"]+)\s*\)|("[^"]+"|[^\s()<>"]+)\s*<\s*("[^"]+"|[^\s()<>"]+))$`)
+
+// GetTemporalTables returns the tables with valid-time periods (PERIOD FOR,
+// Oracle 12c and later), keyed by common.TableKey. Oracle keeps a period as a
+// hidden virtual column with the period's name, and a check constraint on the
+// period's start and end columns. A table can have several periods. Spanner
+// has no periods, so they are reported, not migrated. The query uses only
+// columns that Oracle 11g also has, so it runs (and finds nothing) there.
+func (isi InfoSchemaImpl) GetTemporalTables() (map[string]schema.TemporalTable, error) {
+	q := `SELECT c.table_name, c.column_name, k.constraint_name, k.search_condition
+		FROM all_tab_cols c
+		INNER JOIN all_constraints k
+		ON (k.owner = c.owner AND k.table_name = c.table_name AND k.constraint_type = 'C')
+		WHERE c.owner = :1 AND c.hidden_column = 'YES' AND c.virtual_column = 'YES'
+			AND c.column_id IS NULL
+		ORDER BY c.table_name, c.internal_column_id, k.constraint_name`
+	rows, err := isi.Db.Query(q, strings.ToUpper(isi.DbName))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	unquote := func(s string) string { return strings.Trim(s, `"`) }
+	res := make(map[string]schema.TemporalTable)
+	for rows.Next() {
+		var tableName, colName, constraintName string
+		var condition sql.NullString
+		if err := rows.Scan(&tableName, &colName, &constraintName, &condition); err != nil {
+			return nil, err
+		}
+		cond := strings.TrimSpace(condition.String)
+		var start, end string
+		if m := periodCheckReg.FindStringSubmatch(cond); m != nil && unquote(m[3]) == colName {
+			start, end = unquote(m[1]), unquote(m[2])
+		} else if m := hiddenPeriodCheckReg.FindStringSubmatch(cond); m != nil {
+			// The condition is either parenthesized (groups 1, 2) or not (3, 4).
+			s, e := unquote(m[1]+m[3]), unquote(m[2]+m[4])
+			if s != colName+"_START" || e != colName+"_END" {
+				continue
+			}
+			start, end = s, e
+		} else {
+			continue
+		}
+		key := common.TableKey(isi.DbName, tableName)
+		t := res[key]
+		t.Periods = append(t.Periods, schema.TemporalPeriod{
+			Name:            colName,
+			StartColumn:     start,
+			EndColumn:       end,
+			CheckConstraint: constraintName,
+		})
+		res[key] = t
+	}
+	return res, rows.Err()
+}
+
 // isNotNullConstraint reports whether a check constraint is the one Oracle creates for a
 // NOT NULL column: the condition is exactly `"COL" IS NOT NULL` on that column and the
 // column is NOT NULL. Such constraints are skipped because the column's NOT NULL already
