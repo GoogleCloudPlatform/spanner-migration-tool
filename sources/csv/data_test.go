@@ -207,6 +207,13 @@ func TestConvertData(t *testing.T) {
 		{"numeric", ddl.Type{Name: ddl.Numeric}, "42.6", *big.NewRat(426, 10)},
 		{"string", ddl.Type{Name: ddl.String, Len: ddl.MaxLength}, "eh", "eh"},
 		{"timestamp", ddl.Type{Name: ddl.Timestamp}, "2019-10-29 05:30:00", getTime(t, "2019-10-29T05:30:00Z")},
+		{"timestamp fractional seconds", ddl.Type{Name: ddl.Timestamp}, "2019-10-29 05:30:00.123456", getTime(t, "2019-10-29T05:30:00.123456Z")},
+		{"timestamp iso8601", ddl.Type{Name: ddl.Timestamp}, "2019-10-29T05:30:00", getTime(t, "2019-10-29T05:30:00Z")},
+		{"timestamp iso8601 utc", ddl.Type{Name: ddl.Timestamp}, "2019-10-29T05:30:00Z", getTime(t, "2019-10-29T05:30:00Z")},
+		{"timestamp iso8601 offset", ddl.Type{Name: ddl.Timestamp}, "2019-10-29T05:30:00+05:30", getTime(t, "2019-10-29T00:00:00Z")},
+		{"timestamp iso8601 fractional seconds", ddl.Type{Name: ddl.Timestamp}, "2019-10-29T05:30:00.5-07:00", getTime(t, "2019-10-29T12:30:00.5Z")},
+		{"timestamp offset with space", ddl.Type{Name: ddl.Timestamp}, "2019-10-29 05:30:00+05:30", getTime(t, "2019-10-29T00:00:00Z")},
+		{"timestamp_array iso8601", ddl.Type{Name: ddl.Timestamp, IsArray: true}, "[2019-10-29T05:30:00Z,2019-10-29T05:30:00+05:30]", []spanner.NullTime{{Time: getTime(t, "2019-10-29T05:30:00Z"), Valid: true}, {Time: getTime(t, "2019-10-29T00:00:00Z"), Valid: true}}},
 		{"json", ddl.Type{Name: ddl.JSON}, "{\"key1\": \"value1\"}", "{\"key1\": \"value1\"}"},
 		{"int_array", ddl.Type{Name: ddl.Int64, IsArray: true}, "{1,2,NULL}", []spanner.NullInt64{{Int64: int64(1), Valid: true}, {Int64: int64(2), Valid: true}, {Valid: false}}},
 		{"string_array", ddl.Type{Name: ddl.String, IsArray: true}, "[ab,cd]", []spanner.NullString{{StringVal: "ab", Valid: true}, {StringVal: "cd", Valid: true}}},
@@ -267,6 +274,19 @@ func TestConvertData(t *testing.T) {
 		conv := buildConv([]ddl.CreateTable{spTable})
 		_, _, err := convertData(conv.SpDialect, "", cols, colDefs, tc.vals)
 		assert.NotNil(t, err, tc.name)
+	}
+}
+
+func TestConvTimestampError(t *testing.T) {
+	for _, val := range []string{
+		"2019-10-29",
+		"2019-10-29T05:30",
+		"29/10/2019 05:30:00",
+		"2019-10-29T05:30:00+0530",
+		"2019-10-29T25:30:00Z",
+	} {
+		_, err := convTimestamp(val)
+		assert.NotNil(t, err, val)
 	}
 }
 
