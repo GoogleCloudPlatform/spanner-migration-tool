@@ -130,6 +130,36 @@ func TestApplyRule(t *testing.T) {
 			},
 		},
 		{
+			name: "New name is reserved by Spanner",
+			input: internal.Rule{
+				Name:              "rule-index1",
+				ObjectType:        "Table",
+				AssociatedObjects: "t1",
+				Enabled:           true,
+				Type:              constants.AddIndex,
+				Data: map[string]interface{}{
+					"Name":    "primary_key",
+					"TableId": "t1",
+					"Unique":  false,
+					"Keys":    []interface{}{map[string]interface{}{"ColId": "c2", "Desc": false}},
+				},
+			},
+			statusCode: http.StatusBadRequest,
+			conv: &internal.Conv{
+				SpSchema: map[string]ddl.CreateTable{
+					"t1": {
+						Name: "table1",
+						Id:   "t1",
+						Indexes: []ddl.CreateIndex{{Name: "idx1", TableId: "t1", Unique: false, Keys: []ddl.IndexKey{{ColId: "c2", Desc: false}}},
+							{Name: "idx2", TableId: "t1", Unique: false, Keys: []ddl.IndexKey{{ColId: "c3", Desc: false}, {ColId: "c4", Desc: false}}}},
+					}},
+				Audit: internal.Audit{
+					MigrationType: migration.MigrationData_SCHEMA_ONLY.Enum(),
+				},
+				UsedNames: map[string]bool{"table1": true, "idx1": true, "idx2": true},
+			},
+		},
+		{
 			name: "Invalid input",
 			input: internal.Rule{
 				Name:              "rule-index1",
