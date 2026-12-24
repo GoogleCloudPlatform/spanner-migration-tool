@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/profiles"
 	go_ora "github.com/sijms/go-ora/v2"
 	"github.com/stretchr/testify/assert"
 )
@@ -38,6 +39,36 @@ func TestGetDbNameFromSQLConnectionStrOracle(t *testing.T) {
 			// Same connection string format as profiles.GetSQLConnectionStr for Oracle.
 			connStr := go_ora.BuildUrl("127.0.0.1", 1521, "XEPDB1", tc.user, "p@ss:w#rd", nil)
 			assert.Equal(t, tc.user, getDbNameFromSQLConnectionStr(constants.ORACLE, connStr))
+		})
+	}
+}
+
+func TestGetOracleSchemaOwner(t *testing.T) {
+	connStr := go_ora.BuildUrl("127.0.0.1", 1521, "ORCLPDB1", "c##mig_ro", "secret", nil)
+	tests := []struct {
+		name     string
+		schema   string
+		expected string
+	}{
+		{"explicit schema overrides login user", "app_schema", "APP_SCHEMA"},
+		{"whitespace-trimmed explicit schema", "  App_Schema  ", "APP_SCHEMA"},
+		{"empty schema falls back to login user", "", "C##MIG_RO"},
+		{"whitespace-only schema falls back to login user", "   ", "C##MIG_RO"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := profiles.SourceProfile{
+				Driver: constants.ORACLE,
+				Conn: profiles.SourceProfileConnection{
+					Ty: profiles.SourceProfileConnectionTypeOracle,
+					Oracle: profiles.SourceProfileConnectionOracle{
+						User:   "c##mig_ro",
+						Db:     "ORCLPDB1",
+						Schema: tc.schema,
+					},
+				},
+			}
+			assert.Equal(t, tc.expected, getOracleSchemaOwner(sp, connStr))
 		})
 	}
 }
