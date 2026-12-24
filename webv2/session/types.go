@@ -38,6 +38,7 @@ type SourceDBConnDetails struct {
 	Port           string
 	User           string
 	Password       string
+	Database       string
 	DataCenter     string
 	Path           string
 	ConnectionType string

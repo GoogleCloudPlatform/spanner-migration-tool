@@ -56,46 +56,57 @@ func TestProcessSchemaMYSQL(t *testing.T) {
 		{
 			query: "(?is)SELECT c.table_name.+?FROM information_schema.COLUMNS.+?table_name IN \\(.+\\).+",
 			args:  []driver.Value{"test", "user", "cart", "product", "test", "test_ref"},
-			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra"},
+			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra", "explicit_collation"},
 			rows: [][]driver.Value{
 				// user
-				{"user", "user_id", "text", "text", "NO", "uuid()", nil, nil, nil, nil, constants.DEFAULT_GENERATED},
-				{"user", "name", "text", "text", "NO", "default_name", nil, nil, nil, nil, nil},
-				{"user", "ref", "bigint", "bigint", "NO", nil, nil, nil, nil, nil, nil},
+				{"user", "user_id", "text", "text", "NO", "uuid()", nil, nil, nil, nil, constants.DEFAULT_GENERATED, nil},
+				{"user", "name", "text", "text", "NO", "default_name", nil, nil, nil, nil, nil, nil},
+				{"user", "ref", "bigint", "bigint", "NO", nil, nil, nil, nil, nil, nil, nil},
 				// cart
-				{"cart", "productid", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
-				{"cart", "userid", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
-				{"cart", "quantity", "bigint", "bigint", "YES", nil, nil, 64, 0, nil, nil},
+				{"cart", "productid", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"cart", "userid", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"cart", "quantity", "bigint", "bigint", "YES", nil, nil, 64, 0, nil, nil, nil},
 				// product
-				{"product", "product_id", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
-				{"product", "product_name", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
+				{"product", "product_id", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"product", "product_name", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
 				// test
-				{"test", "id", "bigint", "bigint", "NO", nil, nil, 64, 0, nil, nil},
-				{"test", "s", "set", "set", "YES", nil, nil, nil, nil, nil, nil},
-				{"test", "txt", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
-				{"test", "b", "boolean", "boolean", "YES", nil, nil, nil, nil, nil, nil},
-				{"test", "bs", "bigint", "bigint", "NO", "nextval('test11_bs_seq'::regclass)", nil, 64, 0, nil, nil},
-				{"test", "bl", "blob", "blob", "YES", nil, nil, nil, nil, nil, nil},
-				{"test", "c", "char", "char(1)", "YES", nil, 1, nil, nil, nil, nil},
-				{"test", "c8", "char", "char(8)", "YES", nil, 8, nil, nil, nil, nil},
-				{"test", "d", "date", "date", "YES", nil, nil, nil, nil, nil, nil},
-				{"test", "dec", "decimal", "decimal(20,5)", "YES", nil, nil, 20, 5, nil, nil},
-				{"test", "f8", "double", "double", "YES", nil, nil, 53, nil, nil, nil},
-				{"test", "f4", "float", "float", "YES", nil, nil, 24, nil, nil, nil},
-				{"test", "i8", "bigint", "bigint", "YES", nil, nil, 64, 0, nil, nil},
-				{"test", "i4", "integer", "integer", "YES", nil, nil, 32, 0, nil, "auto_increment"},
-				{"test", "i2", "smallint", "smallint", "YES", nil, nil, 16, 0, nil, nil},
-				{"test", "si", "integer", "integer", "NO", "nextval('test11_s_seq'::regclass)", nil, 32, 0, nil, nil},
-				{"test", "ts", "datetime", "datetime", "YES", nil, nil, nil, nil, nil, nil},
-				{"test", "tz", "timestamp", "timestamp", "YES", nil, nil, nil, nil, nil, nil},
-				{"test", "vc", "varchar", "varchar", "YES", nil, nil, nil, nil, nil, nil},
-				{"test", "vc6", "varchar", "varchar(6)", "YES", nil, 6, nil, nil, nil, nil},
-				{"test", "bu", "bigint", "bigint(20) unsigned", "YES", nil, nil, 20, 0, nil, nil},
+				{"test", "id", "bigint", "bigint", "NO", nil, nil, 64, 0, nil, nil, nil},
+				{"test", "s", "set", "set", "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"test", "txt", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"test", "b", "boolean", "boolean", "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"test", "bs", "bigint", "bigint", "NO", "nextval('test11_bs_seq'::regclass)", nil, 64, 0, nil, nil, nil},
+				{"test", "bl", "blob", "blob", "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"test", "c", "char", "char(1)", "YES", nil, 1, nil, nil, nil, nil, nil},
+				{"test", "c8", "char", "char(8)", "YES", nil, 8, nil, nil, nil, nil, nil},
+				{"test", "d", "date", "date", "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"test", "dec", "decimal", "decimal(20,5)", "YES", nil, nil, 20, 5, nil, nil, nil},
+				{"test", "f8", "double", "double", "YES", nil, nil, 53, nil, nil, nil, nil},
+				{"test", "f4", "float", "float", "YES", nil, nil, 24, nil, nil, nil, nil},
+				{"test", "i8", "bigint", "bigint", "YES", nil, nil, 64, 0, nil, nil, nil},
+				{"test", "i4", "integer", "integer", "YES", nil, nil, 32, 0, nil, "auto_increment", nil},
+				{"test", "i2", "smallint", "smallint", "YES", nil, nil, 16, 0, nil, nil, nil},
+				{"test", "si", "integer", "integer", "NO", "nextval('test11_s_seq'::regclass)", nil, 32, 0, nil, nil, nil},
+				{"test", "ts", "datetime", "datetime", "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"test", "tz", "timestamp", "timestamp", "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"test", "vc", "varchar", "varchar", "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"test", "vc6", "varchar", "varchar(6)", "YES", nil, 6, nil, nil, nil, nil, nil},
+				{"test", "bu", "bigint", "bigint(20) unsigned", "YES", nil, nil, 20, 0, nil, nil, nil},
 				// test_ref
-				{"test_ref", "ref_id", "bigint", "bigint", "NO", nil, nil, 64, 0, nil, nil},
-				{"test_ref", "ref_txt", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
-				{"test_ref", "abc", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
+				{"test_ref", "ref_id", "bigint", "bigint", "NO", nil, nil, 64, 0, nil, nil, nil},
+				{"test_ref", "ref_txt", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"test_ref", "abc", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
 			},
+		},
+		// test.i4 is AUTO_INCREMENT: read the increment, and test has rows.
+		{
+			query: regexp.QuoteMeta("SELECT @@GLOBAL.auto_increment_increment"),
+			cols:  []string{"@@GLOBAL.auto_increment_increment"},
+			rows:  [][]driver.Value{{"1"}},
+		},
+		{
+			query: regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM `test`.`test`)"),
+			cols:  []string{"exists"},
+			rows:  [][]driver.Value{{int64(1)}},
 		},
 		{
 			query: regexp.QuoteMeta(`SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE (TABLE_SCHEMA = 'information_schema' OR TABLE_SCHEMA = 'INFORMATION_SCHEMA') AND TABLE_NAME = 'CHECK_CONSTRAINTS';`),
@@ -192,7 +203,7 @@ func TestProcessSchemaMYSQL(t *testing.T) {
 			"f4":  schema.Column{Name: "f4", Type: schema.Type{Name: "float", Mods: []int64{24}, ArrayBounds: []int64(nil)}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: ""},
 			"f8":  schema.Column{Name: "f8", Type: schema.Type{Name: "double", Mods: []int64{53}, ArrayBounds: []int64(nil)}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: ""},
 			"i2":  schema.Column{Name: "i2", Type: schema.Type{Name: "smallint", Mods: []int64{16}, ArrayBounds: []int64(nil)}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: ""},
-			"i4":  schema.Column{Name: "i4", Type: schema.Type{Name: "integer", Mods: []int64{32}, ArrayBounds: []int64(nil)}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: "", AutoGen: ddl.AutoGenCol{Name: constants.AUTO_INCREMENT, GenerationType: constants.AUTO_INCREMENT}},
+			"i4":  schema.Column{Name: "i4", Type: schema.Type{Name: "integer", Mods: []int64{32}, ArrayBounds: []int64(nil)}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: "", AutoGen: ddl.AutoGenCol{Name: constants.AUTO_INCREMENT, GenerationType: constants.AUTO_INCREMENT}, IdentityIncrement: "1"},
 			"i8":  schema.Column{Name: "i8", Type: schema.Type{Name: "bigint", Mods: []int64{64}, ArrayBounds: []int64(nil)}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: ""},
 			"id":  schema.Column{Name: "id", Type: schema.Type{Name: "bigint", Mods: []int64{64}, ArrayBounds: []int64(nil)}, NotNull: true, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: ""},
 			"s":   schema.Column{Name: "s", Type: schema.Type{Name: "set", Mods: []int64(nil), ArrayBounds: []int64{-1}}, NotNull: false, Ignored: schema.Ignored{Check: false, Identity: false, Default: false, Exclusion: false, ForeignKey: false, AutoIncrement: false}, Id: ""},
@@ -237,10 +248,10 @@ func TestProcessSchemaMYSQLPKOrdering(t *testing.T) {
 		{
 			query: "(?is)SELECT c.table_name.+?FROM information_schema.COLUMNS.+?table_name IN \\(.+\\).+",
 			args:  []driver.Value{"test", "pk_order"},
-			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra"},
+			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra", "explicit_collation"},
 			rows: [][]driver.Value{
-				{"pk_order", "pk_1", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
-				{"pk_order", "pk_2", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
+				{"pk_order", "pk_1", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"pk_order", "pk_2", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
 			},
 		},
 		{
@@ -370,11 +381,11 @@ func TestProcessData_MultiCol(t *testing.T) {
 		{
 			query: "(?is)SELECT c.table_name.+?FROM information_schema.COLUMNS.+?table_name IN \\(.+\\).+",
 			args:  []driver.Value{"test", "test"},
-			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra"},
+			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra", "explicit_collation"},
 			rows: [][]driver.Value{
-				{"test", "a", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
-				{"test", "b", "double", "double", "YES", nil, nil, 53, nil, []byte("a+2.0"), "STORED GENERATED"},
-				{"test", "c", "bigint", "bigint", "YES", nil, nil, 64, 0, []byte("a+1"), "VIRTUAL GENERATED"},
+				{"test", "a", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"test", "b", "double", "double", "YES", nil, nil, 53, nil, []byte("a+2.0"), "STORED GENERATED", nil},
+				{"test", "c", "bigint", "bigint", "YES", nil, nil, 64, 0, []byte("a+1"), "VIRTUAL GENERATED", nil},
 			},
 		},
 		{
@@ -530,11 +541,11 @@ func TestProcessSchema_Sharded(t *testing.T) {
 		{
 			query: "(?is)SELECT c.table_name.+?FROM information_schema.COLUMNS.+?table_name IN \\(.+\\).+",
 			args:  []driver.Value{"test", "test"},
-			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra"},
+			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra", "explicit_collation"},
 			rows: [][]driver.Value{
-				{"test", "a", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
-				{"test", "b", "double", "double", "YES", nil, nil, 53, nil, []byte("a+2.0"), nil},
-				{"test", "c", "bigint", "bigint", "YES", nil, nil, 64, 0, []byte("a+1"), []byte("VIRTUAL GENERATED")},
+				{"test", "a", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"test", "b", "double", "double", "YES", nil, nil, 53, nil, []byte("a+2.0"), nil, nil},
+				{"test", "c", "bigint", "bigint", "YES", nil, nil, 64, 0, []byte("a+1"), []byte("VIRTUAL GENERATED"), nil},
 			},
 		},
 		{
@@ -769,13 +780,13 @@ func TestGetConstraints_CheckConstraintsTableAbsent(t *testing.T) {
 func TestGetColumnsBatch(t *testing.T) {
 	ms := []mockSpec{
 		{
-			query: regexp.QuoteMeta("SELECT c.table_name, c.column_name, c.data_type, c.column_type, c.is_nullable, c.column_default, c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.generation_expression, c.extra FROM information_schema.COLUMNS c where table_schema = ? and table_name IN (?,?) ORDER BY c.table_name, c.ordinal_position;"),
+			query: regexp.QuoteMeta("SELECT c.table_name, c.column_name, c.data_type, c.column_type, c.is_nullable, c.column_default, c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.generation_expression, c.extra, CASE WHEN c.collation_name <> s.default_collation_name THEN c.collation_name END AS explicit_collation FROM information_schema.COLUMNS c LEFT JOIN information_schema.SCHEMATA s ON s.schema_name = c.table_schema where c.table_schema = ? and c.table_name IN (?,?) ORDER BY c.table_name, c.ordinal_position;"),
 			args:  []driver.Value{"test", "user", "cart"},
-			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra"},
+			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra", "explicit_collation"},
 			rows: [][]driver.Value{
-				{"cart", "productid", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
-				{"cart", "userid", "text", "text", "NO", nil, nil, nil, nil, nil, nil},
-				{"user", "user_id", "text", "text", "NO", "uuid()", nil, nil, nil, nil, "DEFAULT_GENERATED"},
+				{"cart", "productid", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"cart", "userid", "text", "text", "NO", nil, nil, nil, nil, nil, nil, nil},
+				{"user", "user_id", "text", "text", "NO", "uuid()", nil, nil, nil, nil, "DEFAULT_GENERATED", nil},
 			},
 		},
 	}
@@ -791,6 +802,83 @@ func TestGetColumnsBatch(t *testing.T) {
 	assert.Contains(t, columnsMap, "user")
 	assert.Len(t, columnsMap["cart"].ColDefs, 2)
 	assert.Len(t, columnsMap["user"].ColDefs, 1)
+}
+
+// MySQL keeps no AUTO_INCREMENT start value; the table option is the next value
+// and is only reported while the table is empty. The increment is the server's.
+func TestGetColumnsBatchAutoIncrementOptions(t *testing.T) {
+	ms := []mockSpec{
+		{
+			query: "(?is)SELECT c.table_name.+?FROM information_schema.COLUMNS.+",
+			args:  []driver.Value{"test", "empty_t", "full_t", "plain_t"},
+			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra", "explicit_collation"},
+			rows: [][]driver.Value{
+				{"empty_t", "id", "bigint", "bigint", "NO", nil, nil, 64, 0, nil, "auto_increment", nil},
+				{"full_t", "id", "bigint", "bigint", "NO", nil, nil, 64, 0, nil, "auto_increment", nil},
+				{"plain_t", "id", "bigint", "bigint", "NO", nil, nil, 64, 0, nil, nil, nil},
+			},
+		},
+		{
+			query: regexp.QuoteMeta("SELECT @@GLOBAL.auto_increment_increment"),
+			cols:  []string{"@@GLOBAL.auto_increment_increment"},
+			rows:  [][]driver.Value{{"10"}},
+		},
+		{
+			query: regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM `test`.`empty_t`)"),
+			cols:  []string{"exists"},
+			rows:  [][]driver.Value{{int64(0)}},
+		},
+		{
+			query: regexp.QuoteMeta("SHOW CREATE TABLE `test`.`empty_t`"),
+			cols:  []string{"Table", "Create Table"},
+			rows:  [][]driver.Value{{"empty_t", "CREATE TABLE `empty_t` (\n  `id` bigint NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT=1000 DEFAULT CHARSET=utf8mb4"}},
+		},
+		{
+			query: regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM `test`.`full_t`)"),
+			cols:  []string{"exists"},
+			rows:  [][]driver.Value{{int64(1)}},
+		},
+	}
+	db := mkMockDB(t, ms)
+	isi := InfoSchemaImpl{"test", db, "migration-project-id", profiles.SourceProfile{}, profiles.TargetProfile{}}
+	conv := internal.MakeConv()
+
+	columnsMap, err := isi.GetColumnsBatch(conv, []common.SchemaAndName{{Schema: "test", Name: "empty_t"}, {Schema: "test", Name: "full_t"}, {Schema: "test", Name: "plain_t"}})
+	assert.NoError(t, err)
+	assert.Equal(t, int64(0), conv.Unexpecteds())
+	col := func(table string) schema.Column {
+		for _, c := range columnsMap[table].ColDefs {
+			return c
+		}
+		return schema.Column{}
+	}
+	assert.Equal(t, "1000", col("empty_t").IdentityNextValue)
+	assert.Equal(t, "10", col("empty_t").IdentityIncrement)
+	assert.Equal(t, "", col("full_t").IdentityNextValue)
+	assert.Equal(t, "10", col("full_t").IdentityIncrement)
+	assert.Equal(t, "", col("plain_t").IdentityNextValue)
+	assert.Equal(t, "", col("plain_t").IdentityIncrement)
+}
+
+func TestGetEmptyTableNextValueDefault(t *testing.T) {
+	ms := []mockSpec{
+		{
+			query: regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM `test`.`t`)"),
+			cols:  []string{"exists"},
+			rows:  [][]driver.Value{{int64(0)}},
+		},
+		{
+			// MySQL omits AUTO_INCREMENT while the next value is 1.
+			query: regexp.QuoteMeta("SHOW CREATE TABLE `test`.`t`"),
+			cols:  []string{"Table", "Create Table"},
+			rows:  [][]driver.Value{{"t", "CREATE TABLE `t` (\n  `id` int NOT NULL AUTO_INCREMENT COMMENT 'AUTO_INCREMENT=5',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"}},
+		},
+	}
+	db := mkMockDB(t, ms)
+	isi := InfoSchemaImpl{"test", db, "migration-project-id", profiles.SourceProfile{}, profiles.TargetProfile{}}
+	conv := internal.MakeConv()
+	assert.Equal(t, "", isi.getEmptyTableNextValue(conv, "t"))
+	assert.Equal(t, int64(0), conv.Unexpecteds())
 }
 
 func TestBuildColumn(t *testing.T) {
@@ -821,4 +909,35 @@ func TestBuildColumn(t *testing.T) {
 	// Test case 4: Auto increment
 	c = buildColumn(conv, colId, colName, "int", "int(11)", "NO", sql.NullString{Valid: false}, sql.NullString{Valid: true, String: "auto_increment"}, sql.NullString{Valid: false}, sql.NullInt64{Valid: false}, sql.NullInt64{Valid: false}, sql.NullInt64{Valid: false})
 	assert.Equal(t, constants.AUTO_INCREMENT, c.AutoGen.Name)
+}
+
+func TestGetColumnsBatchCollation(t *testing.T) {
+	ms := []mockSpec{
+		{
+			query: "(?is)SELECT c.table_name.+?FROM information_schema.COLUMNS.+?table_name IN \\(.+\\).+",
+			args:  []driver.Value{"test", "items"},
+			cols:  []string{"table_name", "column_name", "data_type", "column_type", "is_nullable", "column_default", "character_maximum_length", "numeric_precision", "numeric_scale", "generation_expression", "extra", "explicit_collation"},
+			rows: [][]driver.Value{
+				{"items", "id", "bigint", "bigint", "NO", nil, nil, 64, 0, nil, nil, nil},
+				{"items", "name", "varchar", "varchar(50)", "YES", nil, 50, nil, nil, nil, nil, "utf8mb4_unicode_ci"},
+				{"items", "legacy", "varchar", "varchar(50)", "YES", nil, 50, nil, nil, nil, nil, "latin1_swedish_ci"},
+				{"items", "note", "text", "text", "YES", nil, nil, nil, nil, nil, nil, nil},
+				{"items", "code_bin", "varchar", "varchar(20)", "YES", nil, 20, nil, nil, nil, nil, "utf8mb4_bin"},
+				{"items", "code_0900_bin", "varchar", "varchar(20)", "YES", nil, 20, nil, nil, nil, nil, "utf8mb4_0900_bin"},
+				{"items", "raw", "varbinary", "varbinary(20)", "YES", nil, 20, nil, nil, nil, nil, "binary"},
+			},
+		},
+	}
+	db := mkMockDB(t, ms)
+	isi := InfoSchemaImpl{"test", db, "migration-project-id", profiles.SourceProfile{}, profiles.TargetProfile{}}
+	conv := internal.MakeConv()
+	columnsMap, err := isi.GetColumnsBatch(conv, []common.SchemaAndName{{Schema: "test", Name: "items"}})
+	assert.NoError(t, err)
+	cols := columnsMap["items"]
+	if assert.Equal(t, 7, len(cols.ColIds)) {
+		want := []string{"", "utf8mb4_unicode_ci", "latin1_swedish_ci", "", "", "", ""}
+		for i, w := range want {
+			assert.Equal(t, w, cols.ColDefs[cols.ColIds[i]].Collation, cols.ColDefs[cols.ColIds[i]].Name)
+		}
+	}
 }
