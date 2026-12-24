@@ -166,6 +166,8 @@ type batchedCol struct {
 	name    string
 	srcType string
 	spType  string
+	// detail is shown after the column name when set, e.g. its collation.
+	detail string
 }
 
 // maxBatchedCols caps how many columns a batched issue message lists.
@@ -190,6 +192,9 @@ func describeBatchedCols(cols []batchedCol, withTypes bool) string {
 			break
 		}
 		name := fmt.Sprintf("'%s'", c.name)
+		if c.detail != "" {
+			name = fmt.Sprintf("%s (%s)", name, c.detail)
+		}
 		if withTypes && !sameTypes {
 			name = fmt.Sprintf("%s (%s mapped to %s)", name, c.srcType, c.spType)
 		}
@@ -426,6 +431,20 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 				}
 				l = append(l, toAppend)
 			}
+			if hasSchemaIssue(tableLevelIssues, internal.TemporalTableNotMigrated) {
+				if description, ok := describeTemporalTable(conv, tableId); ok {
+					l = append(l, Issue{
+						Category:    IssueDB[internal.TemporalTableNotMigrated].Category,
+						Description: fmt.Sprintf("Table '%s': %s", conv.SpSchema[tableId].Name, description),
+					})
+				}
+			}
+			if conv.SpDialect == constants.DIALECT_POSTGRESQL && hasSchemaIssue(tableLevelIssues, internal.NumericIndexNotSupported) {
+				l = append(l, skippedPGNumericIndexIssues(conv, tableId)...)
+			}
+			if hasSchemaIssue(tableLevelIssues, internal.ForeignKeyTypeMismatch) {
+				l = append(l, skippedIncompatibleFKIssues(conv, tableId)...)
+			}
 			for _, spIdx := range conv.SpSchema[tableId].Indexes {
 				srcIdx, err := internal.GetSrcIndexFromId(conv.SrcSchema[tableId].Indexes, spIdx.Id)
 				if err != nil {
@@ -436,6 +455,12 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 					toAppend := Issue{
 						Category:    IssueDB[internal.IllegalName].Category,
 						Description: fmt.Sprintf("%s, Index '%s' is mapped to '%s' for table '%s'", IssueDB[internal.IllegalName].Brief, srcIdx.Name, spIdx.Name, conv.SpSchema[tableId].Name),
+					}
+					l = append(l, toAppend)
+				} else if internal.IsReservedIndexName(srcIdx.Name) && srcIdx.Name != spIdx.Name {
+					toAppend := Issue{
+						Category:    IssueDB[internal.ReservedIndexName].Category,
+						Description: fmt.Sprintf("%s, Index '%s' is mapped to '%s' for table '%s'", IssueDB[internal.ReservedIndexName].Brief, srcIdx.Name, spIdx.Name, conv.SpSchema[tableId].Name),
 					}
 					l = append(l, toAppend)
 				} else if !isChanged && srcIdx.Name != spIdx.Name {
@@ -500,7 +525,14 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 			for _, i := range issues[colId] {
 				if IssueDB[i].Severity == p.severity && IssueDB[i].batch {
 					srcColType, spColType := colTypes(colId)
-					batchedCols[i] = append(batchedCols[i], batchedCol{name: colName, srcType: srcColType, spType: spColType})
+					col := batchedCol{name: colName, srcType: srcColType, spType: spColType}
+					switch i {
+					case internal.CollationNotMigrated:
+						col.detail = srcSchema.ColDefs[colId].Collation
+					case internal.MaskingNotMigrated:
+						col.detail = srcSchema.ColDefs[colId].MaskingFunction
+					}
+					batchedCols[i] = append(batchedCols[i], col)
 				}
 			}
 		}
@@ -554,6 +586,13 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 						Description: fmt.Sprintf("Column '%s' has been converted to an identity column in table '%s'. %s", spColName, conv.SpSchema[tableId].Name, IssueDB[i].Brief),
 					}
 					l = append(l, toAppend)
+				case internal.IdentityOptionsNotMigrated:
+					srcCol := conv.SrcSchema[tableId].ColDefs[colId]
+					toAppend := Issue{
+						Category:    IssueDB[i].Category,
+						Description: fmt.Sprintf("Table '%s': Column '%s' is %s with %s in the source. %s", conv.SpSchema[tableId].Name, spColName, identityColumnKind(conv.Source), identityOptionsText(srcCol), IssueDB[i].Brief),
+					}
+					l = append(l, toAppend)
 				case internal.IdentityTypeNotSupported:
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
@@ -564,6 +603,18 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
 						Description: fmt.Sprintf("Table '%s': Column '%s' is an identity primary key of type %s (mapped to %s), while Spanner identity columns must be INT64. An INT64 identity column was added as the primary key, and the source primary key columns are kept with a unique index. To use '%s' as the identity primary key instead, change its type to INT64, set Auto-Generation to IDENTITY, make it the primary key and drop the added primary key column", conv.SpSchema[tableId].Name, spColName, srcColType, spColType, spColName),
+					}
+					l = append(l, toAppend)
+				case internal.CollationNotMigrated:
+					toAppend := Issue{
+						Category:    IssueDB[i].Category,
+						Description: fmt.Sprintf("Table '%s': The source collation of %s is not migrated. %s", conv.SpSchema[tableId].Name, describeBatchedCols(batchedCols[i], false), IssueDB[i].Brief),
+					}
+					l = append(l, toAppend)
+				case internal.MaskingNotMigrated:
+					toAppend := Issue{
+						Category:    IssueDB[i].Category,
+						Description: fmt.Sprintf("Table '%s': The dynamic data masking of %s is not migrated. %s", conv.SpSchema[tableId].Name, describeBatchedCols(batchedCols[i], false), IssueDB[i].Brief),
 					}
 					l = append(l, toAppend)
 				case internal.SequenceCreated:
@@ -586,6 +637,15 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 					toAppend := Issue{
 						Category:    IssueDB[i].Category,
 						Description: fmt.Sprintf("Some columns have a source DB type without a time zone in table '%s': %s. %s", conv.SpSchema[tableId].Name, describeBatchedCols(batchedCols[i], true), IssueDB[i].Brief),
+					}
+					l = append(l, toAppend)
+				case internal.TimestampOffsetDropped:
+					// Sources whose time zone aware types store an offset with
+					// each value (Oracle TIMESTAMP WITH TIME ZONE, SQL Server
+					// datetimeoffset). Batched like Datetime.
+					toAppend := Issue{
+						Category:    IssueDB[i].Category,
+						Description: fmt.Sprintf("Some columns have a source DB type with a time zone offset in table '%s': %s. %s", conv.SpSchema[tableId].Name, describeBatchedCols(batchedCols[i], true), IssueDB[i].Brief),
 					}
 					l = append(l, toAppend)
 				case internal.Widened:
@@ -956,6 +1016,8 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.InheritedTable:               {Brief: "Inherited table automatically flattened into a standalone table", Severity: note, Category: "INHERITED_TABLE"},
 	internal.NonPublicTable:               {Brief: "Tables outside the 'public' schema are ignored", Severity: warning, Category: "NON_PUBLIC_TABLE_IGNORED"},
 	internal.NonPublicSchemaRef:           {Brief: "References to tables outside the 'public' schema are ignored", Severity: note, Category: "NON_PUBLIC_SCHEMA_REFERENCE"},
+	internal.IdentityOptionsNotMigrated: {Brief: "Spanner identity columns generate bit-reversed values and have no increment, so these values were not migrated, and values generated in Spanner don't continue the source's sequence", Severity: warning, Category: "IDENTITY_OPTIONS_NOT_MIGRATED",
+		CategoryDescription: "Identity start value and increment were not migrated"},
 	internal.IdentityTypeNotSupported: {Brief: "Spanner identity columns must be INT64, so the identity was not migrated. To keep it, change the column type to INT64 and set Auto-Generation to IDENTITY", Severity: warning, Category: "IDENTITY_TYPE_NOT_SUPPORTED",
 		CategoryDescription: "Identity column type is not INT64, identity was not migrated"},
 	internal.IdentityPrimaryKeyAdded: {Brief: "column was added as the INT64 identity primary key because the source identity primary key column is not INT64. The source primary key columns are kept, with a unique index", Severity: warning, Category: "IDENTITY_PRIMARY_KEY_ADDED",
@@ -963,10 +1025,21 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.ForeignKeyDeferrableNotSupported: {Brief: "Spanner does not support deferrable foreign keys, so it will be enforced immediately", Severity: warning, Category: "FOREIGN_KEY_DEFERRABLE_NOT_SUPPORTED"},
 	internal.DisabledObjectSkipped: {Brief: "is disabled, not validated or unusable in the source database and has been skipped", Severity: warning, Category: "DISABLED_OBJECT_SKIPPED",
 		CategoryDescription: "Disabled, not validated or unusable source database objects were skipped"},
+	internal.CollationNotMigrated: {Brief: "Spanner has no column collation and compares and sorts strings by their bytes, so comparisons, sorting and case or accent matching can differ from the source", Severity: warning, batch: true, Category: "COLLATION_NOT_MIGRATED",
+		CategoryDescription: "Source column collation was not migrated"},
+	internal.MaskingNotMigrated: {Brief: "Spanner has no column masking, so users who saw only masked values in the source can read the stored values. Protect masked columns another way, e.g. with fine-grained access control", Severity: warning, batch: true, Category: "MASKING_NOT_MIGRATED",
+		CategoryDescription: "Source dynamic data masking was not migrated"},
+	internal.TemporalTableNotMigrated: {Brief: "Spanner has no temporal tables", Severity: warning, Category: "TEMPORAL_TABLE_NOT_MIGRATED",
+		CategoryDescription: "Source temporal table period and system versioning were not migrated"},
 	internal.PGBytesLengthNotSupported: {Brief: "Spanner PostgreSQL bytea has no length, so the source length limit is not enforced", Severity: warning, Category: "PG_BYTES_LENGTH_NOT_SUPPORTED"},
 	internal.NameCollision:             {Brief: "Names must be unique case-insensitively in Spanner", Severity: warning, Category: "NAME_COLLISION"},
 	internal.DependentObjectDropped: {Brief: "An index or foreign key was dropped because a column it used was deleted", Severity: warning, Category: "DEPENDENT_OBJECT_DROPPED",
 		CategoryDescription: "Indexes or foreign keys were dropped because a column they used was deleted"},
+	internal.ReservedIndexName:           {Brief: "Spanner reserves the index name PRIMARY_KEY for the primary key of every table", Severity: warning, Category: "RESERVED_INDEX_NAME"},
+	internal.TimestampOffsetDropped:      {Brief: "The source type stores a time zone offset or region with each value, while Spanner timestamp is an absolute point in time without one, so the offset or region is not kept. Add a column for it if the original offset or region is needed", Severity: warning, batch: true, Category: "TIMESTAMP_OFFSET_WARNING"},
+	internal.ForeignKeyColumnTypeAligned: {Brief: "Column type was changed to match the referenced foreign key column", Severity: warning, Category: "FOREIGN_KEY_COLUMN_TYPE_ALIGNED"},
+	internal.NumericIndexNotSupported:    {Brief: "Spanner PostgreSQL does not support indexes on NUMERIC columns", Severity: warning, Category: "NUMERIC_INDEX_NOT_SUPPORTED"},
+	internal.ForeignKeyTypeMismatch:      {Brief: "Foreign key was skipped because its column types are incompatible with Spanner", Severity: warning, Category: "FOREIGN_KEY_TYPE_MISMATCH"},
 }
 
 type Severity int
@@ -985,7 +1058,7 @@ func countActionableIssues(issues []internal.SchemaIssue) int64 {
 	for _, issue := range issues {
 		// Notes and warnings about skipped disabled/unusable source objects are
 		// informational and do not leave broken Spanner schema state.
-		if IssueDB[issue].Severity == note || issue == internal.DisabledObjectSkipped {
+		if IssueDB[issue].Severity == note || issue == internal.DisabledObjectSkipped || issue == internal.TemporalTableNotMigrated {
 			continue
 		}
 		count++
@@ -1002,6 +1075,53 @@ type tableIssueDescriber func(conv *internal.Conv, tableId string) (string, bool
 var tableIssueDescribers = map[internal.SchemaIssue]tableIssueDescriber{
 	internal.InheritedTable:     describeInheritedTable,
 	internal.NonPublicSchemaRef: describeNonPublicSchemaRef,
+}
+
+// describeTemporalTable describes the temporal behavior of the table that is
+// not migrated: its period and, for a SQL Server system-versioned table, the
+// link to its history table, or for a history table, the table it belongs to.
+func describeTemporalTable(conv *internal.Conv, tableId string) (string, bool) {
+	t := conv.SrcSchema[tableId].Temporal
+	if t == nil {
+		return "", false
+	}
+	srcCols := map[string]bool{}
+	for _, c := range conv.SrcSchema[tableId].ColDefs {
+		srcCols[c.Name] = true
+	}
+	var parts []string
+	for _, p := range t.Periods {
+		period := fmt.Sprintf("The temporal period '%s'", p.Name)
+		if p.StartColumn != "" && p.EndColumn != "" {
+			period = fmt.Sprintf("%s ('%s', '%s')", period, p.StartColumn, p.EndColumn)
+		}
+		if t.HistoryTable != "" {
+			period = fmt.Sprintf("%s and system versioning with history table '%s' are not migrated: ", period, t.HistoryTable)
+		} else {
+			period += " is not migrated: "
+		}
+		// Period columns can be hidden in the source (SQL Server HIDDEN,
+		// Oracle PERIOD FOR without a column list). Hidden columns are not
+		// read, so they are not migrated.
+		if !srcCols[p.StartColumn] || !srcCols[p.EndColumn] {
+			period += "its start and end columns are hidden columns of the source table, so they and their values are not migrated"
+		} else {
+			period += "the period columns are plain columns that Spanner does not maintain"
+		}
+		if t.HistoryTable != "" {
+			period += ", and old rows are not copied to the history table"
+		} else {
+			period += ", and queries by period are not supported"
+		}
+		parts = append(parts, period)
+	}
+	if t.HistoryOf != "" {
+		parts = append(parts, fmt.Sprintf("This is the history table of system-versioned table '%s'. It is migrated as a plain table with no link to that table, and Spanner does not add old rows to it", t.HistoryOf))
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.Join(parts, ". ") + ". " + IssueDB[internal.TemporalTableNotMigrated].Brief, true
 }
 
 // buildDroppedDependentIssues renders one warning per index or foreign key of
@@ -1106,7 +1226,13 @@ func AnalyzeCols(conv *internal.Conv, tableId string) (map[string][]internal.Sch
 		}
 	}
 	warnings += int64(len(warningBatcher))
-	return m, int64(len(srcSchema.ColDefs)), warnings
+	// A temporal table warning is about the table, not a column; count it
+	// once so that the table is not rated as mapped cleanly.
+	cols := int64(len(srcSchema.ColDefs))
+	if hasSchemaIssue(conv.SchemaIssues[tableId].TableLevelIssues, internal.TemporalTableNotMigrated) && warnings < cols {
+		warnings++
+	}
+	return m, cols, warnings
 }
 
 // rateSchema returns an string summarizing the quality of source DB
@@ -1345,4 +1471,91 @@ func nameCollisionIssue(objectLabel, srcName, spName, tableName, clashKind, clas
 		Category:    IssueDB[internal.NameCollision].Category,
 		Description: desc,
 	}
+}
+
+func hasSchemaIssue(issues []internal.SchemaIssue, target internal.SchemaIssue) bool {
+	for _, iss := range issues {
+		if iss == target {
+			return true
+		}
+	}
+	return false
+}
+
+// skippedPGNumericIndexIssues renders one warning per source index on tableId
+// recorded in conv.SkippedNumericIndexes as skipped in PostgreSQL dialect
+// because a key column is NUMERIC.
+func skippedPGNumericIndexIssues(conv *internal.Conv, tableId string) []Issue {
+	sp := conv.SpSchema[tableId]
+	var out []Issue
+	for _, skipped := range conv.SkippedNumericIndexes[tableId] {
+		var numCols []string
+		for _, cid := range skipped.ColumnIds {
+			if col, ok := sp.ColDefs[cid]; ok {
+				numCols = append(numCols, col.Name)
+			}
+		}
+		if len(numCols) == 0 {
+			numCols = skipped.Columns
+		}
+		if len(numCols) == 0 {
+			continue
+		}
+		kind := "Index"
+		if skipped.Unique {
+			kind = "UNIQUE index"
+		}
+		out = append(out, Issue{
+			Category: IssueDB[internal.NumericIndexNotSupported].Category,
+			Description: fmt.Sprintf("Table '%s': %s '%s' on column(s) '%s' was skipped because %s",
+				sp.Name, kind, skipped.Name, strings.Join(numCols, ", "), IssueDB[internal.NumericIndexNotSupported].Brief),
+		})
+	}
+	return out
+}
+
+// skippedIncompatibleFKIssues renders one warning per source foreign key on
+// tableId recorded in conv.SkippedForeignKeys as skipped because its column
+// types are incompatible with Spanner.
+func skippedIncompatibleFKIssues(conv *internal.Conv, tableId string) []Issue {
+	sp := conv.SpSchema[tableId]
+	var out []Issue
+	for _, skipped := range conv.SkippedForeignKeys[tableId] {
+		if len(skipped.Reasons) == 0 {
+			continue
+		}
+		out = append(out, Issue{
+			Category: IssueDB[internal.ForeignKeyTypeMismatch].Category,
+			Description: fmt.Sprintf("Table '%s': Foreign Key '%s' was skipped because %s",
+				sp.Name, skipped.Name, strings.Join(skipped.Reasons, "; ")),
+		})
+	}
+	return out
+}
+
+// identityColumnKind names a source identity column in the report.
+func identityColumnKind(source string) string {
+	if source == constants.MYSQL {
+		return "an AUTO_INCREMENT column"
+	}
+	return "an identity column"
+}
+
+// identityOptionsText describes the start value, next value and increment that
+// the source reports for an identity column. A value the source doesn't report
+// is left out, except the increment, whose default is 1 in every source.
+func identityOptionsText(srcCol schema.Column) string {
+	var parts []string
+	if srcCol.IdentitySeed != "" {
+		parts = append(parts, "start value "+srcCol.IdentitySeed)
+	}
+	if srcCol.IdentityNextValue != "" {
+		parts = append(parts, "next value "+srcCol.IdentityNextValue)
+	}
+	increment := srcCol.IdentityIncrement
+	if increment == "" {
+		increment = "1"
+	}
+	parts = append(parts, "increment "+increment)
+	return strings.Join(parts, " and ")
 }
