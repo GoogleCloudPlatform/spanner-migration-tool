@@ -877,6 +877,14 @@ func RenameIndexes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check that the new names are not reserved by Spanner for indexes.
+	for _, value := range renameMap {
+		if internal.IsReservedIndexName(value) {
+			http.Error(w, fmt.Sprintf("Following name is reserved by Spanner and cannot be used as an index name: %s", value), http.StatusBadRequest)
+			return
+		}
+	}
+
 	// Check that the new names are not already used by existing tables, secondary indexes or foreign key constraints.
 	if ok, err := utilities.CanRename(newNames, table); !ok {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -1327,12 +1335,37 @@ func checkInterleavePrimaryKeyPrefixCondition(tableId string, refTableId string)
 	return ""
 }
 
+func decodeShardIdPrimaryKey(data interface{}) (types.ShardIdPrimaryKey, error) {
+	switch v := data.(type) {
+	case types.ShardIdPrimaryKey:
+		return v, nil
+	case *types.ShardIdPrimaryKey:
+		if v == nil {
+			return types.ShardIdPrimaryKey{}, fmt.Errorf("nil shard id primary key rule data")
+		}
+		return *v, nil
+	default:
+		d, err := json.Marshal(data)
+		if err != nil {
+			return types.ShardIdPrimaryKey{}, err
+		}
+		var shardIdPrimaryKey types.ShardIdPrimaryKey
+		if err := json.Unmarshal(d, &shardIdPrimaryKey); err != nil {
+			return types.ShardIdPrimaryKey{}, err
+		}
+		return shardIdPrimaryKey, nil
+	}
+}
+
 func hasShardIdPrimaryKeyRule() (bool, bool) {
 	sessionState := session.GetSessionState()
 	for _, rule := range sessionState.Conv.Rules {
 		if rule.Type == constants.AddShardIdPrimaryKey {
-			v := rule.Data.(types.ShardIdPrimaryKey)
-			return true, v.AddedAtTheStart
+			shardIdPrimaryKey, err := decodeShardIdPrimaryKey(rule.Data)
+			if err != nil {
+				continue
+			}
+			return true, shardIdPrimaryKey.AddedAtTheStart
 		}
 	}
 	return false, false
