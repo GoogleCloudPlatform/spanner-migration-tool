@@ -204,7 +204,10 @@ export class PrepareMigrationComponent implements OnInit {
           MigrationModes.dataOnly,
           MigrationModes.schemaAndData,
         ]
-        if (this.sourceDatabaseType === SourceDbNames.Cassandra) {
+        if (
+          this.sourceDatabaseType === SourceDbNames.Cassandra ||
+          (this.isSharded && (this.sourceDatabaseType || '').toLowerCase() !== SourceDbNames.MySQL.toLowerCase())
+        ) {
           this.migrationModes = [MigrationModes.schemaOnly]
           this.selectedMigrationMode = MigrationModes.schemaOnly
         }

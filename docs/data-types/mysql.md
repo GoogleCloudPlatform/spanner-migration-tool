@@ -102,6 +102,12 @@ differences. For example, even `VARCHAR(n)` has some special treatment of
 spaces: string with trailing spaces in excess of the column length are truncated
 prior to insertion and a warning is generated.
 
+Column collations are not migrated: Spanner has no column collation and compares and sorts
+strings by their bytes, so comparisons, sorting and case or accent matching can differ from
+MySQL. The report lists the columns whose collation differs from the database default
+(declared on the column or inherited from the table default), unless the collation is binary
+(`binary` or a name ending in `_bin`).
+
 ## SET
 
 MySQL `SET` is a string object that can hold muliple values, each of which must be
