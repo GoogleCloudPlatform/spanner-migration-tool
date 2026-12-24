@@ -38,7 +38,7 @@ column shows the warning, if any, that the conversion report shows for a column 
 | `DATE` | `DATE` | `date` | |
 | `TIME` | `STRING(MAX)` | `character varying` | Spanner has no time type |
 | `DATETIME`, `DATETIME2`, `SMALLDATETIME` | `TIMESTAMP` | `timestamp with time zone` | the source type has no time zone |
-| `DATETIMEOFFSET` | `TIMESTAMP` | `timestamp with time zone` | |
+| `DATETIMEOFFSET` | `TIMESTAMP` | `timestamp with time zone` | the original offset is not kept |
 | `CHAR(n)`, `VARCHAR(n)`, `NCHAR(n)`, `NVARCHAR(n)` | `STRING(n)` | `character varying(n)` | |
 | `VARCHAR(MAX)`, `NVARCHAR(MAX)` | `STRING(2621440)` | `character varying` | possible string overflow |
 | `TEXT`, `NTEXT`, `XML` | `STRING(MAX)` | `character varying` | possible string overflow |
@@ -78,7 +78,8 @@ the report warns about the missing time zone (once per table, listing the affect
 Check how your application interprets these values.
 
 `DATETIMEOFFSET` values are migrated as the same point in time. Spanner does not store the
-offset, so the original offset of each value is not kept.
+offset, so the original offset of each value is not kept, and the report warns about this (once
+per table, listing the affected columns).
 
 Spanner has no time-of-day type, so `TIME` is mapped to `STRING(MAX)` with a warning.
 
@@ -89,6 +90,11 @@ Spanner has no time-of-day type, so `TIME` is mapped to `STRING(MAX)` with a war
 `NTEXT` and `XML` to `STRING(MAX)`. These SQL Server types can hold more data than a Spanner
 `STRING` value (2,621,440 characters), so the report warns about a possible string overflow
 for each such column.
+
+Column collations are not migrated: Spanner has no column collation and compares and sorts
+strings by their bytes, so comparisons, sorting and case or accent matching can differ from
+SQL Server. The report lists the columns declared with a collation other than the database
+default, unless the collation is binary (`_BIN` or `_BIN2`).
 
 ## Binary types
 
@@ -167,7 +173,10 @@ needed.
 
 XML, spatial, nonclustered columnstore, hash and full-text indexes have no Spanner equivalent
 and are skipped. The filter of a filtered index is not migrated, so the Spanner index covers
-all rows. Each of these cases is listed in the Unexpected Conditions section of the report.
+all rows. In the PostgreSQL dialect, a unique index filtered only by `IS NOT NULL` on all of
+its key columns keeps that behaviour, since Spanner's PostgreSQL dialect creates every unique
+index with `IS NOT NULL` on all of its key columns, so it is not reported. Each of these
+cases is listed in the Unexpected Conditions section of the report.
 Clustered and nonclustered indexes that are disabled in SQL Server are skipped and listed in
 the report for their table. Hypothetical indexes (which hold no data) are skipped.
 
@@ -212,6 +221,19 @@ so they become `CURRENT_DATE` there.
 The following defaults are not migrated: current-time functions on columns that are not
 mapped to `TIMESTAMP` or `DATE` (for example `TIME` or `VARCHAR` columns), `NEWID()`, and
 sequence defaults (`NEXT VALUE FOR`).
+
+## Dynamic Data Masking
+
+Spanner has no column masking, so a `MASKED WITH` column is migrated as a plain column and the
+mask is not kept. The report names each masked column and its masking function, so that the
+column can be protected another way, for example with fine-grained access control.
+
+## Temporal Tables
+
+Spanner has no temporal tables. A system-versioned temporal table is migrated as a plain
+table: its `PERIOD FOR SYSTEM_TIME` columns become plain columns that Spanner does not
+maintain, and its history table is migrated as a separate plain table that Spanner does not add
+old rows to. The report names the period, its columns and the history table.
 
 ## Other SQL Server features
 
