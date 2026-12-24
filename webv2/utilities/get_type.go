@@ -73,6 +73,9 @@ func GetType(conv *internal.Conv, newType, tableId, colId string) (ddl.CreateTab
 	if srcCol.Collation != "" {
 		issues = append(issues, internal.CollationNotMigrated)
 	}
+	if srcCol.MaskingFunction != "" {
+		issues = append(issues, internal.MaskingNotMigrated)
+	}
 	if srcCol.Ignored.AutoIncrement {
 		issues = append(issues, internal.AutoIncrement)
 	}

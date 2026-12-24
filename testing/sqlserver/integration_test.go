@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/conversion"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/schema"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/testing/common"
 
 	"google.golang.org/api/iterator"
@@ -132,6 +134,52 @@ func TestIntegration_SQLserver_SchemaSubcommand(t *testing.T) {
 	defer dropDatabase(t, dbURI)
 	checkIdentityColumns(ctx, t, dbURI)
 	checkCollationIssues(t, filePrefix+".session.json")
+	checkTemporalAndMaskingIssues(t, filePrefix+".session.json")
+}
+
+// checkTemporalAndMaskingIssues verifies that the period, system versioning
+// and masked column of a system-versioned temporal table, and the link of its
+// history table, are read from SQL Server and reported.
+func checkTemporalAndMaskingIssues(t *testing.T, sessionFile string) {
+	conv := internal.MakeConv()
+	if err := conversion.ReadSessionFile(conv, sessionFile); err != nil {
+		t.Fatalf("failed to read session file %s: %v", sessionFile, err)
+	}
+	tableId, err := internal.GetTableIdFromSrcName(conv.SrcSchema, "TemporalTable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTemporal := schema.TemporalTable{
+		Periods:      []schema.TemporalPeriod{{Name: "SYSTEM_TIME", StartColumn: "ValidFrom", EndColumn: "ValidTo"}},
+		HistoryTable: "dbo.TemporalTableHistory",
+	}
+	if got := conv.SrcSchema[tableId].Temporal; got == nil || !reflect.DeepEqual(*got, wantTemporal) {
+		t.Fatalf("TemporalTable temporal: got %+v, want %+v", got, wantTemporal)
+	}
+	if !slices.Contains(conv.SchemaIssues[tableId].TableLevelIssues, internal.TemporalTableNotMigrated) {
+		t.Fatalf("TemporalTable: missing temporal table issue, got %v", conv.SchemaIssues[tableId].TableLevelIssues)
+	}
+	colId, err := internal.GetColIdFromSrcName(conv.SrcSchema[tableId].ColDefs, "Secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := conv.SrcSchema[tableId].ColDefs[colId].MaskingFunction; got != "default()" {
+		t.Fatalf("TemporalTable.Secret masking function: got %q, want %q", got, "default()")
+	}
+	if !slices.Contains(conv.SchemaIssues[tableId].ColumnLevelIssues[colId], internal.MaskingNotMigrated) {
+		t.Fatalf("TemporalTable.Secret: missing masking issue, got %v", conv.SchemaIssues[tableId].ColumnLevelIssues[colId])
+	}
+
+	historyId, err := internal.GetTableIdFromSrcName(conv.SrcSchema, "TemporalTableHistory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := conv.SrcSchema[historyId].Temporal; got == nil || got.HistoryOf != "dbo.TemporalTable" {
+		t.Fatalf("TemporalTableHistory temporal: got %+v, want HistoryOf dbo.TemporalTable", got)
+	}
+	if !slices.Contains(conv.SchemaIssues[historyId].TableLevelIssues, internal.TemporalTableNotMigrated) {
+		t.Fatalf("TemporalTableHistory: missing temporal table issue, got %v", conv.SchemaIssues[historyId].TableLevelIssues)
+	}
 }
 
 // checkCollationIssues verifies that a column with a non-default collation

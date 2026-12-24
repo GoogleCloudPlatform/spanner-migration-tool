@@ -122,6 +122,28 @@ type NonPublicTableProvider interface {
 	GetNonPublicTables() ([]SchemaAndName, error)
 }
 
+// TemporalTableProvider is an optional interface for sources with temporal
+// tables (SQL Server system-versioned tables, Oracle PERIOD FOR). It returns
+// the temporal tables of the database keyed by TableKey. Spanner has no
+// temporal tables, so they are only reported.
+type TemporalTableProvider interface {
+	GetTemporalTables() (map[string]schema.TemporalTable, error)
+}
+
+// MaskedColumnProvider is an optional interface for sources with dynamic data
+// masking (SQL Server MASKED WITH). It returns the masking function of each
+// masked column, keyed by TableKey and then column name. Spanner has no
+// column masking, so it is only reported.
+type MaskedColumnProvider interface {
+	GetMaskedColumns() (map[string]map[string]string, error)
+}
+
+// TableKey is the key of a source table in the maps returned by
+// TemporalTableProvider and MaskedColumnProvider.
+func TableKey(schemaName, tableName string) string {
+	return schemaName + "." + tableName
+}
+
 // SchemaAndName contains the schema and name for a table
 type SchemaAndName struct {
 	Schema string
@@ -248,6 +270,8 @@ func (is *InfoSchemaImpl) GenerateSrcSchema(conv *internal.Conv, infoSchema Info
 
 	annotateInheritedTables(conv, infoSchema)
 	annotateNonPublicTables(conv, infoSchema)
+	annotateTemporalTables(conv, infoSchema)
+	annotateMaskedColumns(conv, infoSchema)
 	internal.ResolveForeignKeyIds(conv.SrcSchema)
 	return tableCount, nil
 }
@@ -267,6 +291,69 @@ func annotateInheritedTables(conv *internal.Conv, infoSchema InfoSchema) {
 			table.InheritedFrom = parents
 			conv.SrcSchema[tableId] = table
 		}
+	}
+}
+
+// annotateTemporalTables records the temporal period and history table link
+// of each source temporal table, so that their loss is reported.
+func annotateTemporalTables(conv *internal.Conv, infoSchema InfoSchema) {
+	provider, ok := infoSchema.(TemporalTableProvider)
+	if !ok {
+		return
+	}
+	temporal, err := provider.GetTemporalTables()
+	if err != nil {
+		logger.Log.Warn(fmt.Sprintf("Couldn't get temporal tables, so they are not reported: %s", err))
+		return
+	}
+	for tableId, table := range conv.SrcSchema {
+		if t, ok := temporal[TableKey(table.Schema, table.Name)]; ok {
+			t := t
+			table.Temporal = &t
+			periodChecks := map[string]bool{}
+			for _, p := range t.Periods {
+				if p.CheckConstraint != "" {
+					periodChecks[p.CheckConstraint] = true
+				}
+			}
+			if len(periodChecks) > 0 {
+				var checks []schema.CheckConstraint
+				for _, cc := range table.CheckConstraints {
+					if !periodChecks[cc.Name] {
+						checks = append(checks, cc)
+					}
+				}
+				table.CheckConstraints = checks
+			}
+			conv.SrcSchema[tableId] = table
+		}
+	}
+}
+
+// annotateMaskedColumns records the masking function of each masked source
+// column, so that its loss is reported.
+func annotateMaskedColumns(conv *internal.Conv, infoSchema InfoSchema) {
+	provider, ok := infoSchema.(MaskedColumnProvider)
+	if !ok {
+		return
+	}
+	masked, err := provider.GetMaskedColumns()
+	if err != nil {
+		logger.Log.Warn(fmt.Sprintf("Couldn't get masked columns, so they are not reported: %s", err))
+		return
+	}
+	for tableId, table := range conv.SrcSchema {
+		cols, ok := masked[TableKey(table.Schema, table.Name)]
+		if !ok {
+			continue
+		}
+		for colId, col := range table.ColDefs {
+			if fn, ok := cols[col.Name]; ok {
+				col.MaskingFunction = fn
+				table.ColDefs[colId] = col
+			}
+		}
+		conv.SrcSchema[tableId] = table
 	}
 }
 
