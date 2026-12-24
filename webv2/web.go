@@ -131,6 +131,10 @@ func databaseConnection(w http.ResponseWriter, r *http.Request) {
 	var dataSourceName string
 	switch config.Driver {
 	case constants.CASSANDRA:
+		if config.IsSharded {
+			http.Error(w, "sharded migrations are currently only supported for MySQL, Oracle, and SQL Server databases", http.StatusBadRequest)
+			return
+		}
 		// Cassandra does not use sql.Open. We use the accessor to validate the connection.
 		keyspaceMetadata, err := validateCassandraConnection(config)
 		if err != nil {
@@ -145,17 +149,23 @@ func databaseConnection(w http.ResponseWriter, r *http.Request) {
 		sessionState.KeyspaceMetadata = keyspaceMetadata
 		sessionState.SessionFile = ""
 		sessionState.Dialect = config.Dialect
+		sessionState.IsSharded = false
 		sessionState.SourceDBConnDetails = session.SourceDBConnDetails{
 			Host:           config.Host,
 			Port:           config.Port,
 			User:           config.User,
 			Password:       config.Password,
+			Database:       config.Database,
 			DataCenter:     config.DataCenter,
 			ConnectionType: helpers.DIRECT_CONNECT_MODE,
 		}
 		w.WriteHeader(http.StatusOK)
 		return
 	default:
+		if config.IsSharded && config.Driver != constants.MYSQL && config.Driver != constants.ORACLE && config.Driver != constants.SQLSERVER {
+			http.Error(w, "sharded migrations are currently only supported for MySQL, Oracle, and SQL Server databases", http.StatusBadRequest)
+			return
+		}
 		dataSourceName, err = createDatabaseConnectionString(config)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -190,6 +200,7 @@ func databaseConnection(w http.ResponseWriter, r *http.Request) {
 		Port:           config.Port,
 		User:           config.User,
 		Password:       config.Password,
+		Database:       config.Database,
 		ConnectionType: helpers.DIRECT_CONNECT_MODE,
 	}
 	w.WriteHeader(http.StatusOK)
@@ -251,8 +262,16 @@ func setShardsSourceDBDetailsForBulk(w http.ResponseWriter, r *http.Request) {
 	}
 	var connDetailsList []profiles.DirectConnectionConfig
 	for i, config := range shardConfigs.DbConfigs {
+		driver := config.Driver
+		if driver == "" {
+			driver = sessionState.Driver
+		}
+		if driver != constants.MYSQL {
+			http.Error(w, "sharded data migration is currently only supported for MySQL databases", http.StatusBadRequest)
+			return
+		}
 		dataSourceName := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s", config.User, config.Password, config.Host, config.Port, config.Database)
-		sourceDB, err := sql.Open(config.Driver, dataSourceName)
+		sourceDB, err := sql.Open(driver, dataSourceName)
 		if err != nil {
 			http.Error(w, "Database connection error, check connection properties.", http.StatusInternalServerError)
 			return
@@ -282,6 +301,7 @@ func setShardsSourceDBDetailsForBulk(w http.ResponseWriter, r *http.Request) {
 					Port:           config.Port,
 					User:           config.User,
 					Password:       config.Password,
+					Database:       config.Database,
 					ConnectionType: helpers.DIRECT_CONNECT_MODE,
 				}
 			}
@@ -338,6 +358,7 @@ func setSourceDBDetailsForDirectConnect(w http.ResponseWriter, r *http.Request) 
 			Port:           config.Port,
 			User:           config.User,
 			Password:       config.Password,
+			Database:       config.Database,
 			DataCenter:     config.DataCenter,
 			ConnectionType: helpers.DIRECT_CONNECT_MODE,
 		}
@@ -370,6 +391,7 @@ func setSourceDBDetailsForDirectConnect(w http.ResponseWriter, r *http.Request) 
 		Port:           config.Port,
 		User:           config.User,
 		Password:       config.Password,
+		Database:       config.Database,
 		ConnectionType: helpers.DIRECT_CONNECT_MODE,
 	}
 	w.WriteHeader(http.StatusOK)
@@ -487,6 +509,7 @@ func loadSession(w http.ResponseWriter, r *http.Request) {
 		ConnectionType: helpers.SESSION_FILE_MODE,
 	}
 	sessionState.Dialect = conv.SpDialect
+	sessionState.IsSharded = conv.IsSharded
 
 	convm := session.ConvWithMetadata{
 		SessionMetadata: sessionMetadata,
@@ -649,6 +672,12 @@ func migrate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessionState := session.GetSessionState()
+	if (details.IsSharded || sessionState.IsSharded) &&
+		sessionState.Driver != constants.MYSQL &&
+		details.MigrationMode != helpers.SCHEMA_ONLY {
+		http.Error(w, "sharded data migration is currently only supported for MySQL databases; please use Schema mode for Oracle and SQL Server", http.StatusBadRequest)
+		return
+	}
 	sessionState.Error = nil
 	ctx := context.Background()
 	sessionState.Conv.Audit.Progress = internal.Progress{}
@@ -737,9 +766,7 @@ func getSourceAndTargetProfiles(ctx context.Context, sessionState *session.Sessi
 			sessionState.DbName,
 			sourceDBConnectionDetails.DataCenter)
 	} else {
-		sourceProfileString = fmt.Sprintf("\"host=%v\",\"port=%v\",\"user=%v\",\"password=%v\",\"dbName=%v\"",
-			sourceDBConnectionDetails.Host, sourceDBConnectionDetails.Port, sourceDBConnectionDetails.User,
-			sourceDBConnectionDetails.Password, sessionState.DbName)
+		sourceProfileString = buildDirectConnectSourceProfileString(sourceDBConnectionDetails, sessionState.DbName)
 	}
 
 	sessionState.SpannerDatabaseName = details.TargetDetails.TargetDB
@@ -798,7 +825,20 @@ func getSourceProfileStringForShardedMigrations(sessionState *session.SessionSta
 }
 
 
+func resolveSourceDBName(conn session.SourceDBConnDetails, fallbackDbName string) string {
+	if conn.Database != "" {
+		return conn.Database
+	}
+	return fallbackDbName
+}
+
+func buildDirectConnectSourceProfileString(conn session.SourceDBConnDetails, fallbackDbName string) string {
+	return fmt.Sprintf("\"host=%v\",\"port=%v\",\"user=%v\",\"password=%v\",\"dbName=%v\"",
+		conn.Host, conn.Port, conn.User, conn.Password, resolveSourceDBName(conn, fallbackDbName))
+}
+
 func createConfigFileForShardedBulkMigration(sessionState *session.SessionState, details types.MigrationDetails, fileName string) error {
+	schemaDbName := resolveSourceDBName(sessionState.SourceDBConnDetails, sessionState.DbName)
 	sourceProfileConfig := profiles.SourceProfileConfig{
 		ConfigType: constants.BULK_MIGRATION,
 		ShardConfigurationBulk: profiles.ShardConfigurationBulk{
@@ -807,7 +847,7 @@ func createConfigFileForShardedBulkMigration(sessionState *session.SessionState,
 				User:     sessionState.SourceDBConnDetails.User,
 				Password: sessionState.SourceDBConnDetails.Password,
 				Port:     sessionState.SourceDBConnDetails.Port,
-				DbName:   sessionState.DbName,
+				DbName:   schemaDbName,
 			},
 			DataShards: sessionState.ShardedDbConnDetails,
 		},

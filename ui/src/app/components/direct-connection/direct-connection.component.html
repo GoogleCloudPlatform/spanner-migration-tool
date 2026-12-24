@@ -12,7 +12,7 @@
         </mat-select>
       </mat-form-field>
 
-      <div class="shardingConfig" *ngIf="(connectForm.value.dbEngine === 'mysql')">
+      <div class="shardingConfig" *ngIf="isShardingSupported(connectForm.value.dbEngine)">
         <div class="flex-container">
         <mat-form-field class="flex-item" appearance="outline">
           <mat-label>Sharded Migration</mat-label>
