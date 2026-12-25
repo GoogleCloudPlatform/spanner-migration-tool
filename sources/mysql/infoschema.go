@@ -165,8 +165,13 @@ func (isi InfoSchemaImpl) GetTables() ([]common.SchemaAndName, error) {
 	var tableName string
 	var tables []common.SchemaAndName
 	for rows.Next() {
-		rows.Scan(&tableName)
+		if err := rows.Scan(&tableName); err != nil {
+			return nil, fmt.Errorf("couldn't read table name: %w", err)
+		}
 		tables = append(tables, common.SchemaAndName{Schema: isi.DbName, Name: tableName})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("couldn't get tables: %w", err)
 	}
 	return tables, nil
 }
@@ -232,6 +237,9 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 		}
 		colDefs[tableName][colId] = c
 		colIds[tableName] = append(colIds[tableName], colId)
+	}
+	if err := cols.Err(); err != nil {
+		return nil, fmt.Errorf("couldn't get schema for tables: %w", err)
 	}
 	isi.addAutoIncrementOptions(conv, colDefs)
 
@@ -484,6 +492,9 @@ func (isi InfoSchemaImpl) getConstraintsWithCheck(conv *internal.Conv, tables []
 			m[tableName][col] = append(m[tableName][col], constraintType)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("couldn't get constraints: %w", err)
+	}
 
 	result := make(map[string]common.TableConstraints)
 	for _, t := range tables {
@@ -546,6 +557,9 @@ func (isi InfoSchemaImpl) getConstraintsWithoutCheck(conv *internal.Conv, tables
 			}
 			m[tableName][col] = append(m[tableName][col], constraintType)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("couldn't get constraints: %w", err)
 	}
 
 	result := make(map[string]common.TableConstraints)
@@ -641,6 +655,9 @@ func (isi InfoSchemaImpl) GetForeignKeysBatch(conv *internal.Conv, tables []comm
 			continue
 		}
 		fKeys[tableName][fKeyName] = common.FkConstraint{Name: fKeyName, Table: refTable, Refcols: []string{refCol}, Cols: []string{col}, OnDelete: OnDelete, OnUpdate: OnUpdate}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("couldn't get foreign keys: %w", err)
 	}
 
 	return buildForeignKeys(fKeys), nil
@@ -742,6 +759,9 @@ func (isi InfoSchemaImpl) GetIndexesBatch(conv *internal.Conv, tables []common.S
 			Desc:  (collation.Valid && collation.String == "D"),
 		})
 		indexMap[tableName][name] = index
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("couldn't get indexes: %w", err)
 	}
 
 	return buildIndexes(indexNames, indexMap), nil

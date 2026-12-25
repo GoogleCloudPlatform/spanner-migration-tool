@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"regexp"
 	"testing"
 
@@ -940,4 +941,66 @@ func TestGetColumnsBatchCollation(t *testing.T) {
 			assert.Equal(t, w, cols.ColDefs[cols.ColIds[i]].Collation, cols.ColDefs[cols.ColIds[i]].Name)
 		}
 	}
+}
+
+// A connection that drops while the result of an information_schema query is
+// being read must fail the call: returning what was read so far would migrate
+// a partial schema without any error.
+func TestInfoSchemaReadsReportAnInterruptedResult(t *testing.T) {
+	tables := []common.SchemaAndName{{Schema: "db", Name: "t"}}
+	checkConstraintsExist := func(m sqlmock.Sqlmock) {
+		m.ExpectQuery("CHECK_CONSTRAINTS").WillReturnRows(sqlmock.NewRows([]string{"COUNT(*)"}).AddRow(1))
+	}
+	cases := []struct {
+		name  string
+		setup func(m sqlmock.Sqlmock)
+		call  func(isi InfoSchemaImpl, conv *internal.Conv) error
+	}{
+		{"GetTables", func(m sqlmock.Sqlmock) {},
+			func(isi InfoSchemaImpl, conv *internal.Conv) error { _, err := isi.GetTables(); return err }},
+		{"GetColumnsBatch", func(m sqlmock.Sqlmock) {},
+			func(isi InfoSchemaImpl, conv *internal.Conv) error {
+				_, err := isi.GetColumnsBatch(conv, tables)
+				return err
+			}},
+		{"GetConstraintsBatch with CHECK", func(m sqlmock.Sqlmock) { checkConstraintsExist(m) },
+			func(isi InfoSchemaImpl, conv *internal.Conv) error {
+				_, err := isi.GetConstraintsBatch(conv, tables)
+				return err
+			}},
+		{"GetForeignKeysBatch", func(m sqlmock.Sqlmock) {},
+			func(isi InfoSchemaImpl, conv *internal.Conv) error {
+				_, err := isi.GetForeignKeysBatch(conv, tables)
+				return err
+			}},
+		{"GetIndexesBatch", func(m sqlmock.Sqlmock) {},
+			func(isi InfoSchemaImpl, conv *internal.Conv) error {
+				_, err := isi.GetIndexesBatch(conv, tables, map[string]common.TableColumns{})
+				return err
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			assert.NoError(t, err)
+			defer db.Close()
+			tc.setup(mock)
+			rows := sqlmock.NewRows([]string{"c"}).AddRow("x").RowError(0, errors.New("connection reset"))
+			mock.ExpectQuery(".*").WillReturnRows(rows)
+			isi := InfoSchemaImpl{Db: db, DbName: "db"}
+			err = tc.call(isi, internal.MakeConv())
+			assert.ErrorContains(t, err, "connection reset")
+		})
+	}
+}
+
+func TestGetConstraintsBatchWithoutCheckReportsAnInterruptedResult(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	assert.NoError(t, err)
+	defer db.Close()
+	mock.ExpectQuery("CHECK_CONSTRAINTS").WillReturnRows(sqlmock.NewRows([]string{"COUNT(*)"}).AddRow(0))
+	mock.ExpectQuery(".*").WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow("x").RowError(0, errors.New("connection reset")))
+	isi := InfoSchemaImpl{Db: db, DbName: "db"}
+	_, err = isi.GetConstraintsBatch(internal.MakeConv(), []common.SchemaAndName{{Schema: "db", Name: "t"}})
+	assert.ErrorContains(t, err, "connection reset")
 }
