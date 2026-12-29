@@ -146,11 +146,10 @@ However, **you are NOT restricted to only these categories.** You must research 
 3. **Transactions**: Transaction Isolation Levels (vs Strict Serializability), Pessimistic Locking (`SELECT FOR UPDATE`), Autonomous Transactions.
 4. **Storage**:
    - Table Partitioning (Range/Hash/List), Temporary Tables (Global vs Session).
-   - Engine-Internal / Backing Tables & Hidden / System / Unused Columns (any auxiliary tables or system-generated columns exposed in metadata catalogs) — document exact catalog filters and any **server-version differences** across supported versions.
+   - Engine-Internal / Backing Tables & Hidden / System / Unused Columns (any auxiliary tables or system-generated columns exposed in metadata catalogs) — document exact catalog filters.
    - Default Value Expressions (literals, `NULL`, current-time functions, boolean defaults, sequence defaults) & Generated / Virtual / Computed Columns (`STORED`/`VIRTUAL`).
    - Column Collations (default vs non-default, binary vs non-binary), Dynamic Data Masking, Temporal Tables / System Versioning, Table & Column Comments / Metadata Descriptions.
    - Multi-Schema & Schema-Owner Separation (whether the login user can differ from the target schema owner, and how special-character or dotted identifiers behave).
-   - **Supported Source Versions:** Explicitly document the target source database versions to support (oldest through newest) so downstream implementation and testing skills know which system-catalog versions must be handled and verified.
    - **Sharded Migration Support:** Explicitly evaluate whether sharded schema migration in SMT is in scope for this source (`Supported` or `Unsupported`; data migration is handled outside SMT in data migration pipelines).
    - Time Travel/Flashback, Change Data Capture (CDC), Object-Relational Collections.
 5. **Identity**:
@@ -168,7 +167,7 @@ However, **you are NOT restricted to only these categories.** You must research 
   - `Notes (Spanner PostgreSQL)` (Dedicated architectural space to document limitations, workarounds, or application-tier refactoring requirements specific to Spanner PostgreSQL)
   - `Source DB Documentation URL` (Direct citation proving the source database's behavior)
   - `Spanner Documentation URL` (Direct citation proving Spanner's side of the support claim across dialects)
-- For every feature evaluated, you MUST populate both URL columns using search tools to prevent relying on internal LLM memory. Where a feature has tricky system-catalog extraction or server-version differences (e.g., catalog views added in newer versions, or disabled/hidden flags), note the exact catalog views/flags in the `Notes` columns so the implementation skill can query them accurately.
+- For every feature evaluated, you MUST populate both URL columns using search tools to prevent relying on internal LLM memory. Where a feature has tricky system-catalog extraction (e.g., disabled/hidden flags or auxiliary catalog views), note the exact catalog views/flags in the `Notes` columns so the implementation skill can query them accurately.
 
 ### 4.3 Open-Ended Proprietary Discovery
 - After completing the Master List, you must proactively execute searches for the source database's *"Architecture Overview"* or *"Release Notes"*.

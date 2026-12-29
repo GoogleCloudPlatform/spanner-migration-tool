@@ -23,9 +23,8 @@ Adding a new database requires two main phases (SMT focuses strictly on **schema
 
 **Analyze input files & confirm scope**:
 1. Read the Data-Type Mapping Matrix (including all **precision/scale-tiered rows** and factual semantic/range-loss notes across GoogleSQL and PostgreSQL dialects) and the Feature Mapping Matrix.
-2. Confirm scope directly from the user-provided Feature Mapping Matrix (ask the user if either row is omitted):
+2. Confirm scope directly from the user-provided Feature Mapping Matrix (ask the user if omitted):
    - **Sharding Support:** Read the `Sharded Migration Support` row (`Supported` vs `Unsupported` for sharded **schema** migration; default to `Unsupported` unless explicitly marked supported).
-   - **Supported Source Versions:** Read the `Supported Source Versions` row (oldest through newest) so system-catalog queries work across every target version.
    - *(Data migration is out of scope in SMT and is handled by separate data migration pipelines.)*
 
 **Sample Structures and Header Validation**: You **MUST** strictly validate that the column headers in the user's provided matrices identically match the structural header layouts found in the official SMT samples. If the user's matrices are missing required columns (e.g., missing specific PostgreSQL edge-case columns), halt and require the user to fix their inputs using these templates:
@@ -52,10 +51,10 @@ Load these variables and route physical server commands (compilation, backend bo
 Create `sources/<database>/` and implement either `common.StandardInfoSchema` (per-table queries running in parallel workers, `DefaultWorkers = 20`; never mutate shared maps unsafely—use `conv.Unexpected` which is lock-safe, and implement `common.DisabledObjectsProvider` to return disabled objects) or `common.BatchedInfoSchema` (bulk queries returning `DisabledForeignKeys` / `DisabledCheckConstraints` / `DisabledIndexes` directly). Implement optional `PartitionInfoSchema`, `TableInheritanceProvider`, or `NonPublicTableProvider` if applicable.
 
 1. **Target Matrix Categories**: Extract features from `Storage` (Tables, Columns, Defaults, Generated/Computed Columns, Collations), `Constraints` (Primary Keys, Foreign Keys, Check Constraints, Unique Constraints), `Indexes` (Secondary & Unique Indexes), and `Identity` (Sequences, Identity Options). **CRITICAL RULE**: Exclude any feature explicitly marked `Unsupported` in the Feature Mapping Matrix (or skip and report via the appropriate disabled/unexpected hook).
-2. **System-Catalog Hygiene & Server-Version Compatibility**:
+2. **System-Catalog Hygiene**:
    - Explicitly exclude all engine-internal, backing, staging, metadata, or temporary tables that are not user base tables, and document each SQL filter.
    - Exclude hidden, system-generated, or unused columns while preserving intentional user columns.
-   - If system-catalog columns vary across supported server versions, probe catalog availability at runtime and fall back cleanly rather than assuming the newest version.
+   - Prefer broadly supported system-catalog views/columns (or probe optional metadata columns before querying them) so extraction does not break on older server versions.
    - Exclude a primary key's backing index **only** when its column count and ordinal column order match the primary key exactly; preserve wider indexes that happen to enforce the primary key.
    - Exclude hypothetical indexes, and skip an **entire** index if any of its key columns is absent from the migrated table's column map (never emit a key with an empty `ColId`).
    - Keep `GetTableName` safe against multi-schema collisions and table names containing special characters such as `.` (do not blindly concatenate `schema + "." + table` in a way that breaks FK lookup or leaks schema prefixes).
@@ -143,7 +142,7 @@ Run workspace-wide searches for existing driver constants (e.g., `constants.MYSQ
 Stop writing tautological tests that mirror broken code. Verify all behavior dynamically against the matrices and run `go test -count=1 ./...`:
 1. **Credentials & Profiles (`profiles/*_test.go`, `conversion/conversion_helper_test.go`)**: Special-character credential round-trips through `Get<DB>ConnectionStr` → `url.Parse` → `getDbNameFromSQLConnectionStr`, env-var fallback precedence, and credential redaction in errors.
 2. **Dual-Dialect Precision/Scale & Warnings (`sources/<database>/toddl_test.go`)**: Every row and precision/scale tier in both GoogleSQL and PostgreSQL dialects, asserting exact `ddl.Type` (with `Len`) and exact `[]internal.SchemaIssue` slices across default, PK, and every alternative `spType` (including no spurious warnings on unbounded types and GoogleSQL-only gating for `internal.Numeric`).
-3. **Catalog, Constraints, Indexes, Expressions & Metadata (`sources/<database>/infoschema_test.go`)**: Composite FK/index ordinal ordering, `DESC`, `UNIQUE` constraints, PK-backing index dedup vs wider PK-enforcing index, internal/temp table & hidden/unused column exclusion (plus version-fallback queries), disabled/untrusted/unusable objects, specialized/expression/filtered indexes (including PG `IS NOT NULL` unique exception), dialect-aware `DEFAULT`/`GENERATED`/`CHECK` expression normalization, `IdentitySeed`/`IdentityIncrement`, and non-binary `Collation`.
+3. **Catalog, Constraints, Indexes, Expressions & Metadata (`sources/<database>/infoschema_test.go`)**: Composite FK/index ordinal ordering, `DESC`, `UNIQUE` constraints, PK-backing index dedup vs wider PK-enforcing index, internal/temp table & hidden/unused column exclusion, disabled/untrusted/unusable objects, specialized/expression/filtered indexes (including PG `IS NOT NULL` unique exception), dialect-aware `DEFAULT`/`GENERATED`/`CHECK` expression normalization, `IdentitySeed`/`IdentityIncrement`, and non-binary `Collation`.
 4. **AutoGen & Web `TypeMap` Parity (`sources/<database>/toddl_test.go`, `webv2/utilities/get_type_test.go`, `webv2/api/schema_test.go`)**: `GetColumnAutoGen` (valid identity, sequence `ColumnsUsingSeq`, unknown/error) and assertion that every `srcType.Name` emitted by `infoschema.go` resolves in `<db>TypeMap` / `GetType`.
 5. **Sharding UTs (when sharding is enabled)**: `profiles/source_profile_test.go`, `conversion/get_info_test.go`, `webv2/web_test.go`, and Angular specs (`direct-connection.component.spec.ts`, `prepare-migration.component.spec.ts`).
 6. **Integration Tests & E2E**: You must **NOT** implement Integration Tests (ITs) or execute live E2E validation yourself. Hand off ITs and E2E QA to an independent agent executing `add-source-e2e-integ-test-smt`.
@@ -155,5 +154,5 @@ Stop writing tautological tests that mirror broken code. Verify all behavior dyn
 ### Step 12: Compile, Document, and Handoff
 1. **Compile & Vet**: Run `go build ./...`, `go vet ./...`, and `go test -count=1 ./...`.
 2. **Data-Types Documentation**: Create `docs/data-types/<database>.md` (following existing files in `docs/data-types/` as template) documenting dual-dialect type mappings (including precision/scale tiers), warnings, keys/constraints/indexes/defaults/identity/computed-column behavior, and known limitations, and list the source in `docs/data-types/schema.md`.
-3. **Report**: Create `[database]_implementation_report.md` with clickable file links, the implemented Type Mapping Matrix (Source Type & Precision/Scale Tier -> GoogleSQL / PostgreSQL Spanner Type -> Warnings), Supported Source Versions, and Sharding scope (`Supported` / `Unsupported`).
+3. **Report**: Create `[database]_implementation_report.md` with clickable file links, the implemented Type Mapping Matrix (Source Type & Precision/Scale Tier -> GoogleSQL / PostgreSQL Spanner Type -> Warnings), and Sharding scope (`Supported` / `Unsupported`).
 4. **Independent Testing Handoff**: Explicitly instruct the user to run a new agent with `add-source-e2e-integ-test-smt` to build Integration Tests and perform live QA E2E validation.

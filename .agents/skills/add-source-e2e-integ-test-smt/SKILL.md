@@ -14,7 +14,6 @@ description: Skill for independently generating Integration Tests and performing
 From the user-provided Feature Mapping Matrix (ask the user if omitted), confirm before designing tests:
 - **Migration Scope:** SMT tests **schema migration only** (`schema` subcommand; `schema-and-data` / data migration in SMT is out of scope and being deprecated in favor of separate data migration pipelines).
 - **Sharding Support:** Read the `Sharded Migration Support` row (`Supported` vs `Unsupported` for sharded schema migration).
-- **Supported Source Versions:** Read the `Supported Source Versions` row (oldest through newest target versions) from the user's Feature Mapping Matrix so catalog-view compatibility is verified across those versions.
 
 ### 1.2 Execution Configuration
 If the user provided a `testing_execution.env` file in the workspace, it typically contains the following schema:
@@ -45,10 +44,9 @@ Write a comprehensive suite of integration tests inside `testing/<database>/inte
    - Every lossy/overflow/widening/timezone/collation/identity-option/disabled-object warning expected by the matrices fires.
    - **No spurious warnings** degrade clean tables (e.g., unbounded string types must not emit overflow warnings).
 
-### Step 2: Global Regression & Multi-Version Testing
+### Step 2: Global Regression Testing
 1. **Backend Integration Regressions:** Run `go test -count=1 ./testing/...` (always `-count=1` to disable Go test caching) to guarantee pre-existing sources did not regress.
-2. **Server-Version Compatibility Check:** Verify schema extraction against the supported source versions specified in the user's Feature Mapping Matrix (especially the oldest supported version if different from your primary test container) so version-dependent catalog views do not fail.
-3. **UI Unit & E2E Regressions:** Run Angular Vitest unit tests (`npm test`) and Cypress regression suites (`npm run cypress:run`) inside `ui/`.
+2. **UI Unit & E2E Regressions:** Run Angular Vitest unit tests (`npm test`) and Cypress regression suites (`npm run cypress:run`) inside `ui/`.
 
 ---
 
@@ -101,4 +99,4 @@ Synthetic smoke tables often miss multi-table interactions, naming quirks, parti
 3. **Report**: Create a final markdown artifact (`[database]_testing_report.md`) detailing:
    - Status of new `testing/<database>/integration_test.go`, global `go test -count=1 ./testing/...`, Angular Vitest, and Cypress suites.
    - Dual-dialect (`GoogleSQL` + `PostgreSQL`) pass/fail matrix for the Adversarial Edge-Case Matrix, Sharding tests (if applicable), and Real-World Sample Schema Gate (including exact report ratings and warnings verified).
-   - Server version(s) tested and whether Web UI validation used native browser rendering tools or programmatic `curl` API simulation.
+   - Whether Web UI validation used native browser rendering tools or programmatic `curl` API simulation.
