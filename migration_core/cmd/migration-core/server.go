@@ -15,6 +15,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -29,16 +30,46 @@ const defaultPort = "8080"
 // listenFunc matches net.Listen; tests replace it to avoid binding a fixed port.
 type listenFunc func(network, address string) (net.Listener, error)
 
-func run(ctx context.Context, getenv func(string) string, listen listenFunc, logger *slog.Logger) error {
-	port := getenv("PORT")
+// deps holds what main supplies to run; tests replace individual fields.
+type deps struct {
+	getenv             func(string) string
+	listen             listenFunc
+	logger             *slog.Logger
+	setUpStateDatabase func(ctx context.Context, projectID, instanceID, databaseID string) error
+}
+
+func run(ctx context.Context, d deps) error {
+	if err := setUpStateDatabaseFromEnv(ctx, d); err != nil {
+		return err
+	}
+	port := d.getenv("PORT")
 	if port == "" {
 		port = defaultPort
 	}
-	ln, err := listen("tcp", ":"+port)
+	ln, err := d.listen("tcp", ":"+port)
 	if err != nil {
 		return fmt.Errorf("listen on port %s: %w", port, err)
 	}
-	return serve(ctx, ln, logger)
+	return serve(ctx, ln, d.logger)
+}
+
+func setUpStateDatabaseFromEnv(ctx context.Context, d deps) error {
+	projectID := cmp.Or(d.getenv("CORE_PROJECT_ID"), d.getenv("GOOGLE_CLOUD_PROJECT"))
+	instanceID := d.getenv("CORE_SPANNER_INSTANCE")
+	databaseID := d.getenv("CORE_SPANNER_DATABASE")
+	if projectID == "" || instanceID == "" || databaseID == "" {
+		return fmt.Errorf("missing required configuration: CORE_PROJECT_ID (or GOOGLE_CLOUD_PROJECT)=%q CORE_SPANNER_INSTANCE=%q CORE_SPANNER_DATABASE=%q",
+			projectID, instanceID, databaseID)
+	}
+	if err := d.setUpStateDatabase(ctx, projectID, instanceID, databaseID); err != nil {
+		return err
+	}
+	d.logger.Info("state database is ready",
+		"project_id", projectID,
+		"spanner_instance", instanceID,
+		"spanner_database", databaseID,
+	)
+	return nil
 }
 
 func serve(ctx context.Context, ln net.Listener, logger *slog.Logger) error {
