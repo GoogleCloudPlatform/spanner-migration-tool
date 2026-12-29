@@ -1,0 +1,94 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: migration-core
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'migration_core/**'
+      - '.github/workflows/migration-core.yaml'
+      - '.github/codecov.yml'
+  pull_request:
+    paths:
+      - 'migration_core/**'
+      - '.github/workflows/migration-core.yaml'
+      - '.github/codecov.yml'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: migration_core
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: migration_core/go.sum
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@9fae48acfc02a90574d7c304a1758ef9895495fa # v7
+        with:
+          version: v2.16.0
+          working-directory: migration_core
+
+      - name: Run unit tests
+        run: go test -race -count=1 ./...
+
+  omni-integration-tests:
+    runs-on: self-hosted
+    timeout-minutes: 15
+    services:
+      spanner_omni:
+        image: us-docker.pkg.dev/spanner-omni/images/spanner-omni:2026.r1-beta
+        command: start-single-server
+        # The image's nc has no -z option, so the health check opens a connection and closes it.
+        options: --tmpfs /spanner --health-cmd "nc -w 1 127.0.0.1 15000 </dev/null >/dev/null" --health-interval 2s --health-timeout 2s --health-retries 30
+        ports:
+          - 9010:15000
+          - 9020:15026
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: migration_core/go.sum
+
+      - name: Run tests with Spanner Omni
+        env:
+          # The Go Spanner client reads this variable; here it points at Spanner Omni.
+          SPANNER_EMULATOR_HOST: localhost:9010
+          CORE_SPANNER_TEST_PROJECT: default
+          CORE_SPANNER_TEST_INSTANCE: default
+          CORE_REQUIRE_SPANNER_TESTS: "1"
+        run: go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          version: v0.6.0
+          flags: migration-core
+          files: migration_core/coverage.out
