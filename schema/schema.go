@@ -106,6 +106,20 @@ type Column struct {
 	// column (e.g. default()). Spanner has no column masking, so it is not
 	// migrated and is reported. Empty if the column is not masked.
 	MaskingFunction string `json:",omitempty"`
+	// SequenceTrigger is the name of an enabled source BEFORE INSERT trigger
+	// that populates this column from a sequence (e.g. Oracle SEQUENCE + trigger).
+	// Triggers are not migrated, so a leading primary key column populated this
+	// way is flagged as a Spanner write-hotspot risk.
+	SequenceTrigger string `json:",omitempty"`
+	// UnmigratedSequence is the name of a source sequence referenced by the
+	// column's DEFAULT expression when the sequence could not be migrated to a
+	// Spanner sequence (for example because the column does not map to INT64).
+	UnmigratedSequence string `json:",omitempty"`
+	// IsRangePartitionKey reports whether this column is part of a source RANGE
+	// partition key (including Oracle INTERVAL partitioning). When mapped to a
+	// Spanner TIMESTAMP column, SMT suggests considering a Spanner Row Deletion
+	// Policy (TTL).
+	IsRangePartitionKey bool `json:",omitempty"`
 }
 
 // ForeignKey represents a foreign key.

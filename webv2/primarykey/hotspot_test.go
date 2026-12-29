@@ -61,7 +61,7 @@ func hotspotIssues(conv *internal.Conv) map[string][]internal.SchemaIssue {
 	got := map[string][]internal.SchemaIssue{}
 	for colId, issues := range conv.SchemaIssues["t1"].ColumnLevelIssues {
 		for _, issue := range issues {
-			if issue == internal.HotspotTimestamp || issue == internal.HotspotAutoIncrement {
+			if issue == internal.HotspotTimestamp || issue == internal.HotspotAutoIncrement || issue == internal.SequenceHotspot {
 				got[colId] = append(got[colId], issue)
 			}
 		}
@@ -173,5 +173,35 @@ func TestIsHotSpot_PrimaryKeyEdits(t *testing.T) {
 	isHotSpot([]ddl.IndexKey{{ColId: "c2", Order: 1}, {ColId: "c1", Order: 2}}, table)
 	if got := hotspotIssues(sessionState.Conv); !reflect.DeepEqual(got, map[string][]internal.SchemaIssue{"c2": {internal.HotspotTimestamp}}) {
 		t.Errorf("after remove: got %v", got)
+	}
+}
+
+func TestIsHotSpot_SequenceHotspot(t *testing.T) {
+	sessionState := session.GetSessionState()
+	conv := hotspotConv([]ddl.IndexKey{{ColId: "c1", Order: 1}, {ColId: "c4", Order: 2}})
+	srcCol := conv.SrcSchema["t1"].ColDefs["c1"]
+	srcCol.SequenceTrigger = "TRG_T1_BI"
+	conv.SrcSchema["t1"].ColDefs["c1"] = srcCol
+	sessionState.Conv = conv
+
+	DetectHotspot()
+	if got := hotspotIssues(sessionState.Conv); !reflect.DeepEqual(got, map[string][]internal.SchemaIssue{"c1": {internal.SequenceHotspot}}) {
+		t.Fatalf("leading sequence-trigger PK: got %v", got)
+	}
+
+	// Reordering another column first clears SequenceHotspot.
+	table := sessionState.Conv.SpSchema["t1"]
+	isHotSpot([]ddl.IndexKey{{ColId: "c4", Order: 1}, {ColId: "c1", Order: 2}}, table)
+	if got := hotspotIssues(sessionState.Conv); !reflect.DeepEqual(got, map[string][]internal.SchemaIssue{}) {
+		t.Fatalf("after reorder: got %v", got)
+	}
+
+	// Attaching a Spanner AutoGen (e.g., BIT_REVERSED_POSITIVE sequence/identity) clears SequenceHotspot.
+	spCol := table.ColDefs["c1"]
+	spCol.AutoGen = ddl.AutoGenCol{Name: "t1_seq", GenerationType: "Sequence"}
+	table.ColDefs["c1"] = spCol
+	isHotSpot([]ddl.IndexKey{{ColId: "c1", Order: 1}, {ColId: "c4", Order: 2}}, table)
+	if got := hotspotIssues(sessionState.Conv); !reflect.DeepEqual(got, map[string][]internal.SchemaIssue{}) {
+		t.Fatalf("with AutoGen attached: got %v", got)
 	}
 }

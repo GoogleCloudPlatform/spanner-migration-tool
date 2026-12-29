@@ -46,6 +46,7 @@ func isHotSpot(pks []ddl.IndexKey, spannerTable ddl.CreateTable) {
 	}
 	hotspotTimestamp(firstColId, spannerTable)
 	hotspotAutoincrement(firstColId, spannerTable)
+	hotspotSequence(firstColId, spannerTable)
 }
 
 // firstPrimaryKeyColId returns the column id of the first primary key column:
@@ -103,8 +104,23 @@ func detecthotspotAutoincrement(spannerTable ddl.CreateTable, spannerColumnId st
 	}
 }
 
-// clearHotspotIssues removes HotspotTimestamp and HotspotAutoIncrement from
-// every column of the table.
+// hotspotSequence flags a leading primary key column populated by an unmigrated
+// source sequence (such as an Oracle BEFORE INSERT trigger or non-INT64
+// DEFAULT seq.NEXTVAL) when no Spanner AutoGen is attached.
+func hotspotSequence(firstColId string, spannerTable ddl.CreateTable) {
+	c, ok := spannerTable.ColDefs[firstColId]
+	if !ok || c.AutoGen.GenerationType != "" {
+		return
+	}
+	sessionState := session.GetSessionState()
+	sourcetable := sessionState.Conv.SrcSchema[spannerTable.Id]
+	if srcCol, ok := sourcetable.ColDefs[firstColId]; ok && (srcCol.SequenceTrigger != "" || srcCol.UnmigratedSequence != "") {
+		addColumnIssue(spannerTable.Id, firstColId, internal.SequenceHotspot)
+	}
+}
+
+// clearHotspotIssues removes HotspotTimestamp, HotspotAutoIncrement and
+// SequenceHotspot from every column of the table.
 func clearHotspotIssues(spannerTable ddl.CreateTable) {
 	sessionState := session.GetSessionState()
 	tableIssues, ok := sessionState.Conv.SchemaIssues[spannerTable.Id]
@@ -114,6 +130,7 @@ func clearHotspotIssues(spannerTable ddl.CreateTable) {
 	for colId, issues := range tableIssues.ColumnLevelIssues {
 		issues = utilities.RemoveSchemaIssue(issues, internal.HotspotTimestamp)
 		issues = utilities.RemoveSchemaIssue(issues, internal.HotspotAutoIncrement)
+		issues = utilities.RemoveSchemaIssue(issues, internal.SequenceHotspot)
 		tableIssues.ColumnLevelIssues[colId] = issues
 	}
 }

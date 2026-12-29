@@ -18,7 +18,10 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
+	"weak"
 
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
@@ -336,18 +339,36 @@ func (isi InfoSchemaImpl) GetColumnsBatch(conv *internal.Conv, tables []common.S
 
 		// DATA_DEFAULT holds the sequence nextval for identity columns and the
 		// generation expression for virtual columns; only populate DefaultValue for
-		// regular column defaults.
+		// regular column defaults. Sequence-backed defaults (DEFAULT seq.NEXTVAL)
+		// on INT64-fitting columns are migrated to Spanner BIT_REVERSED_POSITIVE
+		// sequences; non-INT64 sequence defaults are recorded in UnmigratedSequence
+		// so leading primary keys receive a hotspot warning.
 		if colDefault.Valid && identityCol != "YES" && virtualCol != "YES" {
-			stmt, ok := toSpannerDefault(colDefault.String, dataType, conv.SpDialect)
-			if !ok {
-				c.Ignored.Default = true
-			} else if stmt != "" {
-				c.DefaultValue = ddl.DefaultValue{
-					IsPresent: true,
-					Value: ddl.Expression{
-						ExpressionId: internal.GenerateExpressionId(),
-						Statement:    stmt,
-					},
+			if seqSchema, seqName, isSeq := parseSequenceNextval(colDefault.String); isSeq {
+				if seqSchema == "" {
+					seqSchema = owner
+				}
+				if oracleFitsInt64(c.Type) {
+					c.AutoGen = ddl.AutoGenCol{
+						Name:           isi.registerSequence(conv, seqSchema, seqName),
+						GenerationType: constants.SEQUENCE,
+					}
+				} else {
+					c.Ignored.Default = true
+					c.UnmigratedSequence = seqName
+				}
+			} else {
+				stmt, ok := toSpannerDefault(colDefault.String, dataType, conv.SpDialect)
+				if !ok {
+					c.Ignored.Default = true
+				} else if stmt != "" {
+					c.DefaultValue = ddl.DefaultValue{
+						IsPresent: true,
+						Value: ddl.Expression{
+							ExpressionId: internal.GenerateExpressionId(),
+							Statement:    stmt,
+						},
+					}
 				}
 			}
 		} else if colDefault.Valid && virtualCol == "YES" && !strings.HasPrefix(colName, "SYS_") {
@@ -1187,4 +1208,298 @@ func toSpannerGeneratedExpr(raw string, colDefs map[string]schema.Column, dialec
 		b.WriteByte(ch)
 	}
 	return b.String()
+}
+
+var (
+	// sequenceNextvalPartsReg parses "[schema.]seq.NEXTVAL" with optional double
+	// quotes around each identifier.
+	sequenceNextvalPartsReg = regexp.MustCompile(`(?i)^(?:("[^"]+"|[A-Za-z_][A-Za-z0-9_$#]*)\s*\.\s*)?("[^"]+"|[A-Za-z_][A-Za-z0-9_$#]*)\s*\.\s*"?nextval"?$`)
+	referencingNewAliasReg  = regexp.MustCompile(`(?i)\bNEW\s+AS\s+("[^"]+"|[A-Za-z_][A-Za-z0-9_$#]*)`)
+	nextvalInExprReg        = regexp.MustCompile(`(?i)\.\s*"?nextval"?\b`)
+)
+
+// parseOracleIdentifier unquotes a double-quoted Oracle identifier (preserving
+// exact case) or uppercases an unquoted identifier to match Oracle's dictionary.
+func parseOracleIdentifier(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return s[1 : len(s)-1]
+	}
+	return strings.ToUpper(s)
+}
+
+// parseSequenceNextval extracts the (schema, sequence) name from an Oracle
+// column DATA_DEFAULT expression of the form [schema.]seq.NEXTVAL.
+func parseSequenceNextval(raw string) (string, string, bool) {
+	unwrapped := stripOuterParens(strings.TrimSpace(raw))
+	m := sequenceNextvalPartsReg.FindStringSubmatch(unwrapped)
+	if m == nil {
+		return "", "", false
+	}
+	var seqSchema string
+	if m[1] != "" {
+		seqSchema = parseOracleIdentifier(m[1])
+	}
+	seqName := parseOracleIdentifier(m[2])
+	return seqSchema, seqName, seqName != ""
+}
+
+// oracleFitsInt64 reports whether an Oracle column type maps to Spanner INT64,
+// which is required to attach a Spanner SEQUENCE default.
+func oracleFitsInt64(srcType schema.Type) bool {
+	re := regexp.MustCompile(`\(\d+(,\s*\d+)?\)`)
+	baseType := strings.TrimSpace(strings.ToUpper(re.ReplaceAllString(srcType.Name, "")))
+	switch baseType {
+	case "INTEGER", "INT", "SMALLINT":
+		return true
+	case "NUMBER", "NUMERIC", "DECIMAL", "DEC":
+		return classifyNumber(srcType.Mods) == numberFitsInt64
+	default:
+		return false
+	}
+}
+
+type oracleSequenceNamer struct {
+	mu        sync.Mutex
+	byKey     map[string]string // "SCHEMA.SEQ" -> Spanner sequence name
+	usedLower map[string]bool
+}
+
+var (
+	oracleSeqNamersMu sync.Mutex
+	oracleSeqNamers   = map[weak.Pointer[internal.Conv]]*oracleSequenceNamer{}
+)
+
+func getOracleSequenceNamer(conv *internal.Conv) *oracleSequenceNamer {
+	key := weak.Make(conv)
+	oracleSeqNamersMu.Lock()
+	defer oracleSeqNamersMu.Unlock()
+	if n, ok := oracleSeqNamers[key]; ok {
+		return n
+	}
+	n := &oracleSequenceNamer{
+		byKey:     map[string]string{},
+		usedLower: map[string]bool{},
+	}
+	oracleSeqNamers[key] = n
+	runtime.AddCleanup(conv, func(k weak.Pointer[internal.Conv]) {
+		oracleSeqNamersMu.Lock()
+		defer oracleSeqNamersMu.Unlock()
+		delete(oracleSeqNamers, k)
+	}, key)
+	return n
+}
+
+// registerSequence assigns a deterministic Spanner name for an Oracle sequence
+// referenced by a column DEFAULT and records it once in conv.SrcSequences.
+func (isi InfoSchemaImpl) registerSequence(conv *internal.Conv, seqSchema, seqName string) string {
+	n := getOracleSequenceNamer(conv)
+	owner := strings.ToUpper(isi.DbName)
+	if seqSchema == "" {
+		seqSchema = owner
+	}
+	seqKey := seqSchema + "." + seqName
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if existing, ok := n.byKey[seqKey]; ok {
+		return existing
+	}
+
+	base, _ := internal.FixName(seqName)
+	if n.usedLower[strings.ToLower(base)] && !strings.EqualFold(seqSchema, owner) {
+		base, _ = internal.FixName(seqSchema + "_" + seqName)
+	}
+	candidate := base
+	for i := 2; n.usedLower[strings.ToLower(candidate)]; i++ {
+		candidate = fmt.Sprintf("%s_%d", base, i)
+	}
+	n.byKey[seqKey] = candidate
+	n.usedLower[strings.ToLower(candidate)] = true
+
+	conv.ConvLock.Lock()
+	if conv.SrcSequences == nil {
+		conv.SrcSequences = make(map[string]ddl.Sequence)
+	}
+	id := internal.GenerateSequenceId()
+	conv.SrcSequences[id] = ddl.Sequence{Id: id, Name: candidate}
+	conv.ConvLock.Unlock()
+	return candidate
+}
+
+// GetSequenceTriggers inspects enabled BEFORE INSERT triggers on migrated
+// tables in ALL_TRIGGERS and returns tableName -> colName -> triggerName for
+// columns populated from an Oracle sequence (.NEXTVAL).
+func (isi InfoSchemaImpl) GetSequenceTriggers(conv *internal.Conv) (map[string]map[string]string, error) {
+	q := `SELECT TABLE_NAME, TRIGGER_NAME, REFERENCING_NAMES, TRIGGER_BODY
+		FROM ALL_TRIGGERS
+		WHERE TABLE_OWNER = UPPER(:1)
+		AND STATUS = 'ENABLED'
+		AND TRIGGER_TYPE IN ('BEFORE EACH ROW', 'COMPOUND')
+		AND TRIGGERING_EVENT LIKE '%INSERT%'
+		ORDER BY TABLE_NAME, TRIGGER_NAME`
+	rows, err := isi.Db.Query(q, isi.DbName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make(map[string]map[string]string)
+	for rows.Next() {
+		var tableName, triggerName string
+		var refNames, body sql.NullString
+		if err := rows.Scan(&tableName, &triggerName, &refNames, &body); err != nil {
+			continue
+		}
+		if !body.Valid || strings.TrimSpace(body.String) == "" {
+			continue
+		}
+		cols := extractSequenceTriggerColumns(body.String, refNames.String)
+		for _, colName := range cols {
+			if result[tableName] == nil {
+				result[tableName] = make(map[string]string)
+			}
+			if _, exists := result[tableName][colName]; !exists {
+				result[tableName][colName] = triggerName
+			}
+		}
+	}
+	return result, nil
+}
+
+// extractSequenceTriggerColumns parses an Oracle trigger body and returns the
+// column names assigned from a sequence .NEXTVAL via :NEW.<col> := ... or
+// SELECT ...NEXTVAL INTO :NEW.<col> FROM ...
+func extractSequenceTriggerColumns(body string, referencingNames string) []string {
+	newAlias := "NEW"
+	if m := referencingNewAliasReg.FindStringSubmatch(referencingNames); m != nil {
+		newAlias = parseOracleIdentifier(m[1])
+	}
+	cleaned := stripOracleCommentsAndStrings(body)
+	quotedAlias := regexp.QuoteMeta(newAlias)
+
+	seen := map[string]bool{}
+	var cols []string
+	addCol := func(rawCol string) {
+		col := parseOracleIdentifier(rawCol)
+		if col != "" && !seen[col] {
+			seen[col] = true
+			cols = append(cols, col)
+		}
+	}
+
+	// Pattern 1: :NEW.<col> := <expr containing .NEXTVAL>;
+	assignRe := regexp.MustCompile(`(?is):\s*"?` + quotedAlias + `"?\s*\.\s*("[^"]+"|[A-Za-z_][A-Za-z0-9_$#]*)\s*:=\s*([^;]+)`)
+	for _, m := range assignRe.FindAllStringSubmatch(cleaned, -1) {
+		if nextvalInExprReg.MatchString(m[2]) {
+			addCol(m[1])
+		}
+	}
+
+	// Pattern 2: SELECT <expr containing .NEXTVAL> INTO :NEW.<col> FROM ...
+	// Single INTO target (no comma between INTO and FROM) avoids misattributing
+	// multi-column SELECT INTO statements.
+	selectIntoRe := regexp.MustCompile(`(?is)\bselect\s+([^;]+?)\s+into\s+:\s*"?` + quotedAlias + `"?\s*\.\s*("[^"]+"|[A-Za-z_][A-Za-z0-9_$#]*)\s+from\b`)
+	for _, m := range selectIntoRe.FindAllStringSubmatch(cleaned, -1) {
+		if nextvalInExprReg.MatchString(m[1]) {
+			addCol(m[2])
+		}
+	}
+	return cols
+}
+
+// stripOracleCommentsAndStrings removes -- line comments, /* */ block comments,
+// and single-quoted string literal contents so regexes cannot match commented
+// code or string literals containing ".nextval".
+func stripOracleCommentsAndStrings(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		// Single-quoted string literal (handles '' escapes).
+		if s[i] == '\'' {
+			b.WriteString("''")
+			i++
+			for i < len(s) {
+				if s[i] == '\'' {
+					if i+1 < len(s) && s[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Double-quoted identifier: keep verbatim so quoted column names survive.
+		if s[i] == '"' {
+			b.WriteByte(s[i])
+			i++
+			for i < len(s) {
+				b.WriteByte(s[i])
+				if s[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Line comment -- ...
+		if s[i] == '-' && i+1 < len(s) && s[i+1] == '-' {
+			i += 2
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Block comment /* ... */
+		if s[i] == '/' && i+1 < len(s) && s[i+1] == '*' {
+			i += 2
+			for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(s) {
+				i += 2
+			} else {
+				i = len(s)
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+// GetRangePartitionKeyColumns queries ALL_PART_TABLES and ALL_PART_KEY_COLUMNS
+// for RANGE-partitioned tables (which includes Oracle INTERVAL partitioning)
+// and returns tableName -> ordered list of partition key column names.
+func (isi InfoSchemaImpl) GetRangePartitionKeyColumns(conv *internal.Conv) (map[string][]string, error) {
+	q := `SELECT PT.TABLE_NAME, PKC.COLUMN_NAME
+		FROM ALL_PART_TABLES PT
+		JOIN ALL_PART_KEY_COLUMNS PKC
+		  ON PKC.OWNER = PT.OWNER
+		 AND PKC.NAME = PT.TABLE_NAME
+		 AND PKC.OBJECT_TYPE = 'TABLE'
+		WHERE PT.OWNER = UPPER(:1)
+		  AND PT.PARTITIONING_TYPE = 'RANGE'
+		ORDER BY PT.TABLE_NAME, PKC.COLUMN_POSITION`
+	rows, err := isi.Db.Query(q, isi.DbName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make(map[string][]string)
+	for rows.Next() {
+		var tableName, colName string
+		if err := rows.Scan(&tableName, &colName); err != nil {
+			continue
+		}
+		result[tableName] = append(result[tableName], colName)
+	}
+	return result, nil
 }

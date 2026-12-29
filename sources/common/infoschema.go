@@ -16,9 +16,11 @@ package common
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
+	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/constants"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/common/task"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/internal"
 	"github.com/GoogleCloudPlatform/spanner-migration-tool/logger"
@@ -142,6 +144,21 @@ type MaskedColumnProvider interface {
 // TemporalTableProvider and MaskedColumnProvider.
 func TableKey(schemaName, tableName string) string {
 	return schemaName + "." + tableName
+}
+
+// SequenceTriggerProvider is an optional interface for sources that inspect
+// enabled BEFORE INSERT triggers populating columns from a source sequence.
+// Returns tableName -> colName -> triggerName.
+type SequenceTriggerProvider interface {
+	GetSequenceTriggers(conv *internal.Conv) (map[string]map[string]string, error)
+}
+
+// RangePartitionProvider is an optional interface for sources that report RANGE
+// partition key columns for partitioned tables (used to suggest Spanner Row
+// Deletion Policies on timestamp columns).
+// Returns tableName -> ordered list of partition key column names.
+type RangePartitionProvider interface {
+	GetRangePartitionKeyColumns(conv *internal.Conv) (map[string][]string, error)
 }
 
 // SchemaAndName contains the schema and name for a table
@@ -268,12 +285,80 @@ func (is *InfoSchemaImpl) GenerateSrcSchema(conv *internal.Conv, infoSchema Info
 		return 0, e
 	}
 
+	resolveSequenceTableCollisions(conv)
 	annotateInheritedTables(conv, infoSchema)
 	annotateNonPublicTables(conv, infoSchema)
 	annotateTemporalTables(conv, infoSchema)
 	annotateMaskedColumns(conv, infoSchema)
+	annotateSequenceTriggers(conv, infoSchema)
+	annotateRangePartitions(conv, infoSchema)
 	internal.ResolveForeignKeyIds(conv.SrcSchema)
 	return tableCount, nil
+}
+
+// resolveSequenceTableCollisions renames any registered source sequence whose
+// name collides case-insensitively with a source table name (so the table keeps
+// its name in Spanner) by reusing internal.GetSpannerValidName, and updates
+// every column AutoGen referencing it.
+func resolveSequenceTableCollisions(conv *internal.Conv) {
+	if len(conv.SrcSequences) == 0 || len(conv.SrcSchema) == 0 {
+		return
+	}
+	nameConv := &internal.Conv{UsedNames: make(map[string]bool, len(conv.SrcSchema)+len(conv.SrcSequences))}
+	for _, tableId := range GetSortedTableIdsBySrcName(conv.SrcSchema) {
+		internal.GetSpannerValidName(nameConv, conv.SrcSchema[tableId].Name)
+	}
+	seqIds := make([]string, 0, len(conv.SrcSequences))
+	for id := range conv.SrcSequences {
+		seqIds = append(seqIds, id)
+	}
+	sort.Slice(seqIds, func(i, j int) bool {
+		if conv.SrcSequences[seqIds[i]].Name != conv.SrcSequences[seqIds[j]].Name {
+			return conv.SrcSequences[seqIds[i]].Name < conv.SrcSequences[seqIds[j]].Name
+		}
+		return seqIds[i] < seqIds[j]
+	})
+
+	// Reserve non-colliding sequence names first so renaming a colliding sequence
+	// cannot steal another sequence's original name.
+	var collidingIds []string
+	for _, id := range seqIds {
+		seq := conv.SrcSequences[id]
+		fixed, _ := internal.FixName(seq.Name)
+		if nameConv.UsedNames[strings.ToLower(fixed)] {
+			collidingIds = append(collidingIds, id)
+			continue
+		}
+		internal.GetSpannerValidName(nameConv, seq.Name)
+	}
+	if len(collidingIds) == 0 {
+		return
+	}
+
+	renamed := make(map[string]string, len(collidingIds))
+	for _, id := range collidingIds {
+		seq := conv.SrcSequences[id]
+		oldName := seq.Name
+		newName := internal.GetSpannerValidName(nameConv, oldName)
+		seq.Name = newName
+		conv.SrcSequences[id] = seq
+		renamed[oldName] = newName
+	}
+	for tableId, tbl := range conv.SrcSchema {
+		changed := false
+		for colId, col := range tbl.ColDefs {
+			if col.AutoGen.GenerationType == constants.SEQUENCE {
+				if newName, ok := renamed[col.AutoGen.Name]; ok {
+					col.AutoGen.Name = newName
+					tbl.ColDefs[colId] = col
+					changed = true
+				}
+			}
+		}
+		if changed {
+			conv.SrcSchema[tableId] = tbl
+		}
+	}
 }
 
 func annotateInheritedTables(conv *internal.Conv, infoSchema InfoSchema) {
@@ -370,6 +455,86 @@ func annotateNonPublicTables(conv *internal.Conv, infoSchema InfoSchema) {
 	for _, t := range tables {
 		conv.AddNonPublicTable(t.Schema, t.Name)
 	}
+}
+
+func annotateSequenceTriggers(conv *internal.Conv, infoSchema InfoSchema) {
+	provider, ok := infoSchema.(SequenceTriggerProvider)
+	if !ok || len(conv.SrcSchema) == 0 {
+		return
+	}
+	triggers, err := provider.GetSequenceTriggers(conv)
+	if err != nil {
+		logger.Log.Warn(fmt.Sprintf("Couldn't get sequence trigger information: %s", err))
+		return
+	}
+	for tableId, table := range conv.SrcSchema {
+		colTriggers, ok := triggers[table.Name]
+		if !ok || len(colTriggers) == 0 {
+			continue
+		}
+		changed := false
+		for colName, triggerName := range colTriggers {
+			colId, found := lookupColumnId(table, colName)
+			if !found {
+				continue
+			}
+			col := table.ColDefs[colId]
+			if col.SequenceTrigger == "" {
+				col.SequenceTrigger = triggerName
+				table.ColDefs[colId] = col
+				changed = true
+			}
+		}
+		if changed {
+			conv.SrcSchema[tableId] = table
+		}
+	}
+}
+
+func annotateRangePartitions(conv *internal.Conv, infoSchema InfoSchema) {
+	provider, ok := infoSchema.(RangePartitionProvider)
+	if !ok || len(conv.SrcSchema) == 0 {
+		return
+	}
+	partColsByTable, err := provider.GetRangePartitionKeyColumns(conv)
+	if err != nil {
+		logger.Log.Warn(fmt.Sprintf("Couldn't get range partition key information: %s", err))
+		return
+	}
+	for tableId, table := range conv.SrcSchema {
+		partCols, ok := partColsByTable[table.Name]
+		if !ok || len(partCols) == 0 {
+			continue
+		}
+		changed := false
+		for _, colName := range partCols {
+			colId, found := lookupColumnId(table, colName)
+			if !found {
+				continue
+			}
+			col := table.ColDefs[colId]
+			if !col.IsRangePartitionKey {
+				col.IsRangePartitionKey = true
+				table.ColDefs[colId] = col
+				changed = true
+			}
+		}
+		if changed {
+			conv.SrcSchema[tableId] = table
+		}
+	}
+}
+
+func lookupColumnId(table schema.Table, colName string) (string, bool) {
+	if colId, ok := table.ColNameIdMap[colName]; ok {
+		return colId, true
+	}
+	for colId, col := range table.ColDefs {
+		if strings.EqualFold(col.Name, colName) {
+			return colId, true
+		}
+	}
+	return "", false
 }
 
 func (is *InfoSchemaImpl) generateSrcSchemaBatched(conv *internal.Conv, bis BatchedInfoSchema, tables []SchemaAndName, numWorkers int) (int, error) {

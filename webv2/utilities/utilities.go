@@ -127,6 +127,7 @@ func RemoveSchemaIssues(schemaissue []internal.SchemaIssue) []internal.SchemaIss
 	for _, issue := range []internal.SchemaIssue{
 		internal.HotspotAutoIncrement,
 		internal.HotspotTimestamp,
+		internal.SequenceHotspot,
 		internal.UniqueIndexPrimaryKey,
 		internal.UniqueIndexPrimaryKeyNullable,
 		internal.InterleavedOrder,

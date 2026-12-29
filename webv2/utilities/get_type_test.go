@@ -148,6 +148,28 @@ func TestGetType(t *testing.T) {
 			wantErr:    false,
 			wantIssues: []internal.SchemaIssue{internal.MaskingNotMigrated},
 		},
+		{
+			name:       "Oracle RANGE partition key keeps TTL suggestion when TIMESTAMP",
+			driver:     constants.ORACLE,
+			source:     constants.ORACLE,
+			dialect:    constants.DIALECT_GOOGLESQL,
+			srcCol:     schema.Column{Name: "event_ts", Type: schema.Type{Name: "TIMESTAMP(6)"}, IsRangePartitionKey: true},
+			newType:    ddl.Timestamp,
+			wantType:   ddl.Type{Name: ddl.Timestamp},
+			wantErr:    false,
+			wantIssues: []internal.SchemaIssue{internal.Datetime, internal.RowDeletionPolicySuggestion},
+		},
+		{
+			name:       "Oracle RANGE partition key drops TTL suggestion when changed to STRING",
+			driver:     constants.ORACLE,
+			source:     constants.ORACLE,
+			dialect:    constants.DIALECT_GOOGLESQL,
+			srcCol:     schema.Column{Name: "event_ts", Type: schema.Type{Name: "TIMESTAMP(6)"}, IsRangePartitionKey: true},
+			newType:    ddl.String,
+			wantType:   ddl.Type{Name: ddl.String, Len: ddl.MaxLength},
+			wantErr:    false,
+			wantIssues: []internal.SchemaIssue{internal.Widened},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -308,5 +330,45 @@ func TestGetType_PGDialectUniqueNumericConvertsToVarchar(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, ddl.Type{Name: ddl.String, Len: ddl.MaxLength}, gotType)
 		assert.Contains(t, conv.SchemaIssues["t1"].ColumnLevelIssues["c1"], internal.NumericPKNotSupported)
+	})
+
+	t.Run("Oracle leading PK with sequence trigger keeps SequenceHotspot after type change", func(t *testing.T) {
+		conv := &internal.Conv{
+			SpDialect: constants.DIALECT_GOOGLESQL,
+			Source:    constants.ORACLE,
+			SpSchema: map[string]ddl.CreateTable{
+				"t1": {
+					Id:   "t1",
+					Name: "EVENTS",
+					ColDefs: map[string]ddl.ColumnDef{
+						"c1": {Id: "c1", Name: "ID", T: ddl.Type{Name: ddl.Int64}},
+						"c2": {Id: "c2", Name: "TENANT_ID", T: ddl.Type{Name: ddl.Int64}},
+					},
+					PrimaryKeys: []ddl.IndexKey{{ColId: "c2", Order: 2}, {ColId: "c1", Order: 1}},
+				},
+			},
+			SrcSchema: map[string]schema.Table{
+				"t1": {
+					Id:     "t1",
+					Name:   "EVENTS",
+					ColIds: []string{"c1", "c2"},
+					ColDefs: map[string]schema.Column{
+						"c1": {Id: "c1", Name: "ID", Type: schema.Type{Name: "NUMBER", Mods: []int64{10}}, SequenceTrigger: "TRG_EVENTS_BI"},
+						"c2": {Id: "c2", Name: "TENANT_ID", Type: schema.Type{Name: "NUMBER", Mods: []int64{10}}},
+					},
+				},
+			},
+			SchemaIssues: map[string]internal.TableIssues{
+				"t1": {ColumnLevelIssues: map[string][]internal.SchemaIssue{}},
+			},
+		}
+		_, _, err := GetType(conv, ddl.String, "t1", "c1")
+		assert.NoError(t, err)
+		assert.Contains(t, conv.SchemaIssues["t1"].ColumnLevelIssues["c1"], internal.SequenceHotspot)
+
+		// Non-leading PK column must not receive SequenceHotspot.
+		_, _, err = GetType(conv, ddl.String, "t1", "c2")
+		assert.NoError(t, err)
+		assert.NotContains(t, conv.SchemaIssues["t1"].ColumnLevelIssues["c2"], internal.SequenceHotspot)
 	})
 }

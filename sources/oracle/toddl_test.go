@@ -525,6 +525,18 @@ func TestGetColumnAutoGen(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Equal(t, &ddl.AutoGenCol{Name: constants.IDENTITY, GenerationType: constants.IDENTITY, IdentityOptions: conv.DefaultIdentityOptions}, autoGen)
 
+	// Oracle sequence-backed defaults attach to the corresponding Spanner sequence.
+	conv.SpSequences["s1"] = ddl.Sequence{Id: "s1", Name: "ORD_SEQ", SequenceKind: "BIT REVERSED POSITIVE"}
+	autoGen, err = td.GetColumnAutoGen(conv, ddl.AutoGenCol{Name: "ORD_SEQ", GenerationType: constants.SEQUENCE}, "c1", "t1")
+	assert.Nil(t, err)
+	assert.Equal(t, &ddl.AutoGenCol{Name: "ORD_SEQ", GenerationType: constants.SEQUENCE}, autoGen)
+	assert.Equal(t, []string{"c1"}, conv.SpSequences["s1"].ColumnsUsingSeq["t1"])
+
+	// Missing sequence returns an error rather than emitting dangling DDL.
+	autoGen, err = td.GetColumnAutoGen(conv, ddl.AutoGenCol{Name: "MISSING_SEQ", GenerationType: constants.SEQUENCE}, "c2", "t1")
+	assert.NotNil(t, err)
+	assert.Equal(t, &ddl.AutoGenCol{}, autoGen)
+
 	// Anything else is not supported, but never returns nil.
 	autoGen, err = td.GetColumnAutoGen(conv, ddl.AutoGenCol{Name: "x", GenerationType: "x"}, "c1", "t1")
 	assert.NotNil(t, err)
