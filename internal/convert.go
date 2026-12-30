@@ -67,6 +67,9 @@ type Conv struct {
 	DroppedDependents      map[string][]DroppedDependent    `json:",omitempty"` // Table id -> indexes and foreign keys dropped because a column they used was deleted.
 	SkippedNumericIndexes  map[string][]SkippedNumericIndex `json:",omitempty"` // Table id -> indexes skipped in PostgreSQL dialect because a key column is NUMERIC.
 	SkippedForeignKeys     map[string][]SkippedForeignKey   `json:",omitempty"` // Table id -> foreign keys skipped because their column types are incompatible with Spanner.
+	TruncatedPrimaryKeys   map[string][]string              `json:",omitempty"` // Table id -> ids of the columns removed from its primary key to fit Spanner's key column limit.
+	TruncatedIndexes       map[string][]TruncatedIndex      `json:",omitempty"` // Table id -> indexes cut (or skipped) because their key has more columns than Spanner allows.
+	SkippedWideForeignKeys map[string][]SkippedWideKey      `json:",omitempty"` // Table id -> foreign keys skipped because a backing index would have more key columns than Spanner allows.
 }
 
 // DroppedDependentKind is the kind of object recorded in DroppedDependent.
@@ -95,6 +98,27 @@ type SkippedNumericIndex struct {
 	Unique    bool
 	ColumnIds []string `json:",omitempty"`
 	Columns   []string
+}
+
+// TruncatedIndex records an index whose key, counting the primary key columns
+// that Spanner adds to it, had more columns than Spanner allows (KeyColumns).
+// RemovedColIds are the index key columns removed from the end of its key to
+// fit. If no index key column could be kept, Skipped is true and the index was
+// left out.
+type TruncatedIndex struct {
+	Name          string
+	Unique        bool
+	KeyColumns    int
+	RemovedColIds []string `json:",omitempty"`
+	Skipped       bool     `json:",omitempty"`
+}
+
+// SkippedWideKey records a foreign key that was skipped because the key of an
+// index Spanner creates to back it, counting the primary key columns that
+// Spanner adds to it, has more columns than Spanner allows.
+type SkippedWideKey struct {
+	Name       string
+	KeyColumns int
 }
 
 // SkippedForeignKey records a source foreign key that was skipped because its
@@ -223,6 +247,9 @@ const (
 	CollationNotMigrated
 	MaskingNotMigrated
 	TemporalTableNotMigrated
+	PrimaryKeyTruncated
+	IndexKeyTruncated
+	ForeignKeyKeyLimitExceeded
 )
 
 const (

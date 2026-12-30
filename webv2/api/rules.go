@@ -106,6 +106,8 @@ func ApplyRule(w http.ResponseWriter, r *http.Request) {
 		}
 		setShardIdColumnAsPrimaryKey(shardIdPrimaryKey.AddedAtTheStart)
 		addShardIdColumnToForeignKeys(shardIdPrimaryKey.AddedAtTheStart)
+		// Adding the shard id column can take foreign keys over Spanner's limit.
+		common.SkipForeignKeysOverKeyLimit(sessionState.Conv, common.GetSortedTableIdsBySrcName(sessionState.Conv.SrcSchema))
 	} else {
 		http.Error(w, "Invalid rule type", http.StatusInternalServerError)
 		return

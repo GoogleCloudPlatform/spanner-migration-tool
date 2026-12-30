@@ -17,6 +17,7 @@ package primarykey
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -427,4 +428,59 @@ func TestPrimarykey(t *testing.T) {
 			assert.Equal(t, tt.expectedConv, &conv)
 		}
 	}
+}
+
+// wideTable returns a table with numCols columns c1, c2, ... and a primary key
+// on c1.
+func wideTable(numCols int) ddl.CreateTable {
+	table := ddl.CreateTable{Name: "wide", Id: "t1", ColDefs: map[string]ddl.ColumnDef{}, PrimaryKeys: []ddl.IndexKey{{ColId: "c1", Order: 1}}}
+	for i := 1; i <= numCols; i++ {
+		id := fmt.Sprintf("c%d", i)
+		table.ColIds = append(table.ColIds, id)
+		table.ColDefs[id] = ddl.ColumnDef{Name: id, Id: id, T: ddl.Type{Name: ddl.Int64}}
+	}
+	return table
+}
+
+func TestPrimarykey_TooManyColumns(t *testing.T) {
+	sessionState := session.GetSessionState()
+	sessionState.Conv = internal.MakeConv()
+	sessionState.Conv.SpSchema["t1"] = wideTable(17)
+
+	pkRequest := PrimaryKeyRequest{TableId: "t1"}
+	for i := 1; i <= 17; i++ {
+		pkRequest.Columns = append(pkRequest.Columns, ddl.IndexKey{ColId: fmt.Sprintf("c%d", i), Order: i})
+	}
+	body, err := json.Marshal(pkRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest("POST", "/primarykey", bytes.NewBuffer(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	http.HandlerFunc(PrimaryKey).ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Contains(t, rr.Body.String(), "primary key has 17 columns, but Spanner allows at most 16")
+	assert.Equal(t, []ddl.IndexKey{{ColId: "c1", Order: 1}}, sessionState.Conv.SpSchema["t1"].PrimaryKeys)
+}
+
+// Setting the primary key in the UI replaces a truncated one, so the
+// truncation warning is cleared.
+func TestUpdatePrimaryKey_ClearsPrimaryKeyTruncated(t *testing.T) {
+	sessionState := session.GetSessionState()
+	sessionState.Conv = internal.MakeConv()
+	sessionState.Conv.SpSchema["t1"] = wideTable(17)
+	sessionState.Conv.TruncatedPrimaryKeys = map[string][]string{"t1": {"c17"}}
+	sessionState.Conv.SchemaIssues["t1"] = internal.TableIssues{
+		TableLevelIssues:  []internal.SchemaIssue{internal.PrimaryKeyTruncated},
+		ColumnLevelIssues: map[string][]internal.SchemaIssue{},
+	}
+
+	UpdatePrimaryKey(PrimaryKeyRequest{TableId: "t1", Columns: []ddl.IndexKey{{ColId: "c1", Order: 1}, {ColId: "c2", Order: 2}}})
+
+	assert.Equal(t, []ddl.IndexKey{{ColId: "c1", Order: 1}, {ColId: "c2", Order: 2}}, sessionState.Conv.SpSchema["t1"].PrimaryKeys)
+	assert.Empty(t, sessionState.Conv.TruncatedPrimaryKeys)
+	assert.Nil(t, sessionState.Conv.SchemaIssues["t1"].TableLevelIssues)
 }

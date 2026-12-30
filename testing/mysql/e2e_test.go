@@ -64,6 +64,7 @@ type IndexLimitTestCase struct {
 	expectedTotalNumberOfIndexes int64
 	expectedNumberOfIndexesPerTable map[string]int64
 	expectedNumberOfColumnsPerIndex map[string]int64
+	expectedTableLevelSchemaIssues map[string][]internal.SchemaIssue
 }
 
 type TableInterleaveLimitTestCase struct {
@@ -260,8 +261,14 @@ func TestE2E_CheckTableLimits(t *testing.T) {
 			dialect: constants.DIALECT_GOOGLESQL,
 			ddls: []string{generateCreateTableDdlWithPrimaryKeys("t1", 17)},
 
-			expectError: true,
-			expectErrorMessageContains: "too many keys",
+			// Only the first 16 key columns are kept in the primary key; the 17th
+			// stays on the table as a regular column, with a warning.
+			expectedNumberOfTablesCreated: 1,
+			expectedNumberOfColumnsPerTable: map[string]int64{"t1": 17},
+			expectedNumberOfPrimaryKeyColumnsPerTable: map[string]int64{"t1": 16},
+			expectedTableLevelSchemaIssues: map[string][]internal.SchemaIssue{
+				"t1": []internal.SchemaIssue{internal.PrimaryKeyTruncated},
+			},
 		},
 		{
 			name: "Postgres dialect with table with primary key with more than 16 columns",
@@ -269,8 +276,14 @@ func TestE2E_CheckTableLimits(t *testing.T) {
 			dialect: constants.DIALECT_POSTGRESQL,
 			ddls: []string{generateCreateTableDdlWithPrimaryKeys("t1", 17)},
 
-			expectError: true,
-			expectErrorMessageContains: "too many keys",
+			// Only the first 16 key columns are kept in the primary key; the 17th
+			// stays on the table as a regular column, with a warning.
+			expectedNumberOfTablesCreated: 1,
+			expectedNumberOfColumnsPerTable: map[string]int64{"t1": 17},
+			expectedNumberOfPrimaryKeyColumnsPerTable: map[string]int64{"t1": 16},
+			expectedTableLevelSchemaIssues: map[string][]internal.SchemaIssue{
+				"t1": []internal.SchemaIssue{internal.PrimaryKeyTruncated},
+			},
 		},
 		{
 			name: "Spanner dialect with table with primary key with exactly 16 columns",
@@ -522,8 +535,13 @@ func TestE2E_CheckIndexLimits(t *testing.T) {
 			dialect: constants.DIALECT_GOOGLESQL,
 			ddls: generateCreateTableDdlWithSingleIndexDdl("t1", 17),
 
-			expectError: true,
-			expectErrorMessageContains: "too many keys",
+			// The index key is cut to fit and reported, so the schema is
+			// created with the index instead of being rejected by Spanner.
+			expectError: false,
+			expectedNumberOfIndexesPerTable: map[string]int64{"t1": 1},
+			expectedTableLevelSchemaIssues: map[string][]internal.SchemaIssue{
+				"t1": []internal.SchemaIssue{internal.IndexKeyTruncated},
+			},
 		},
 		{
 			name: "Postgres dialect with table with index with more than 16 columns",
@@ -531,8 +549,13 @@ func TestE2E_CheckIndexLimits(t *testing.T) {
 			dialect: constants.DIALECT_POSTGRESQL,
 			ddls: generateCreateTableDdlWithSingleIndexDdl("t1", 17),
 
-			expectError: true,
-			expectErrorMessageContains: "too many keys",
+			// The index key is cut to fit and reported, so the schema is
+			// created with the index instead of being rejected by Spanner.
+			expectError: false,
+			expectedNumberOfIndexesPerTable: map[string]int64{"t1": 1},
+			expectedTableLevelSchemaIssues: map[string][]internal.SchemaIssue{
+				"t1": []internal.SchemaIssue{internal.IndexKeyTruncated},
+			},
 		},
 		{
 			name: "Spanner dialect with table with index with exactly 16 columns",
@@ -709,9 +732,11 @@ func runIndexLimitTestCase(t *testing.T, tmpdir string, tc IndexLimitTestCase, i
 		}
 
 		assert.Contains(t, output, tc.expectErrorMessageContains)
+		checkSchemaIssues(t, filePrefix, tc.expectedTableLevelSchemaIssues)
 		checkDatabaseNotCreatedOrEmpty(t, dbURI, tc.dialect)
 	} else {
 		assert.NoError(t, err)
+		checkSchemaIssues(t, filePrefix, tc.expectedTableLevelSchemaIssues)
 		checkDatabaseIndexes(t, dbURI, tc)
 	}
 }
@@ -939,6 +964,10 @@ func checkNumberOfIndexesPerTable(t *testing.T, client *spanner.Client, expected
 	var tableName string
 	var numberOfIndexes int64
 	actualNumberOfIndexesPerTable := make(map[string]int64)
+	// A table without secondary indexes has no row in the result.
+	for _, table := range tableNames {
+		actualNumberOfIndexesPerTable[table] = 0
+	}
 	for {
 		row, err := iter.Next()
 		if err == iterator.Done {

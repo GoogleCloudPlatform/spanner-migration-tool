@@ -93,6 +93,12 @@ func PrimaryKey(w http.ResponseWriter, r *http.Request) {
 
 	}
 
+	if len(pkRequest.Columns) > ddl.MaxKeyColumns {
+		log.Println("Too many primary key columns error")
+		http.Error(w, fmt.Sprintf("primary key has %d columns, but Spanner allows at most %d", len(pkRequest.Columns), ddl.MaxKeyColumns), http.StatusBadRequest)
+		return
+	}
+
 	if isValidColumnOrder(pkRequest) {
 		log.Println("Two primary key column can  not have same order")
 		http.Error(w, fmt.Sprintf("two primary key column can  not have same order"), http.StatusBadRequest)
@@ -149,5 +155,8 @@ func UpdatePrimaryKey(pkRequest PrimaryKeyRequest) {
 			}
 		}
 	}
+	// The primary key is now the one set here, so a warning about a
+	// truncated primary key no longer applies.
+	common.ClearPrimaryKeyTruncated(sessionState.Conv, pkRequest.TableId)
 	common.ComputeNonKeyColumnSize(sessionState.Conv, pkRequest.TableId)
 }

@@ -578,12 +578,25 @@ func RestoreSecondaryIndex(w http.ResponseWriter, r *http.Request) {
 
 	conv := sessionState.Conv
 
+	// An index over Spanner's key column limit is cut to fit below. Refuse
+	// one of which not even the first key column fits, before CvtIndexHelper
+	// registers the index name.
+	srcKeys := ddl.CreateIndex{}
+	for _, key := range srcIndex.Keys {
+		srcKeys.Keys = append(srcKeys.Keys, ddl.IndexKey{ColId: key.ColId, Order: key.Order})
+	}
+	if kept, _ := common.CutIndexKey(conv.SpSchema[tableId], srcKeys); len(kept) == 0 {
+		http.Error(w, fmt.Sprintf("Index '%s' can't be restored: its key has %d columns, counting the primary key columns that Spanner adds to the index key, but Spanner allows at most %d", srcIndex.Name, common.IndexKeyColumnCount(conv.SpSchema[tableId], srcKeys), ddl.MaxKeyColumns), http.StatusBadRequest)
+		return
+	}
 	spIndex := common.CvtIndexHelper(conv, tableId, srcIndex, conv.SpSchema[tableId].ColIds, conv.SpSchema[tableId].ColDefs)
+	common.ClearTruncatedIndex(conv, tableId, spIndex.Name)
 	spIndexes := conv.SpSchema[tableId].Indexes
 	spIndexes = append(spIndexes, spIndex)
 	spTable := conv.SpSchema[tableId]
 	spTable.Indexes = spIndexes
 	conv.SpSchema[tableId] = spTable
+	common.TruncateIndexesOverKeyLimit(conv, []string{tableId})
 
 	sessionState.Conv = conv
 	index.AssignInitialOrders()
@@ -1044,6 +1057,13 @@ func UpdateIndexes(w http.ResponseWriter, r *http.Request) {
 
 	st := sessionState.Conv.SrcSchema[table]
 
+	if len(newIndexes) > 0 {
+		if numKeys := common.IndexKeyColumnCount(sp, newIndexes[0]); numKeys > ddl.MaxKeyColumns {
+			http.Error(w, fmt.Sprintf("Index '%s' has %d key columns, counting the primary key columns that Spanner adds to the index key, but Spanner allows at most %d", newIndexes[0].Name, numKeys, ddl.MaxKeyColumns), http.StatusBadRequest)
+			return
+		}
+	}
+
 	for i, ind := range sp.Indexes {
 		if ind.TableId == newIndexes[0].TableId && ind.Id == newIndexes[0].Id {
 
@@ -1184,6 +1204,7 @@ func (tableHandler *TableAPIHandler) restoreTableHelper(w http.ResponseWriter, t
 		http.Error(w, fmt.Sprintf("Restoring spanner table fail"), http.StatusBadRequest)
 	}
 	conv.AddPrimaryKeys()
+	updateSessionFile := false
 	if sessionState.IsSharded {
 		conv.IsSharded = true
 		conv.AddShardIdColumn()
@@ -1193,10 +1214,18 @@ func (tableHandler *TableAPIHandler) restoreTableHelper(w http.ResponseWriter, t
 			setShardIdColumnAsPrimaryKeyPerTable(isAddedAtFirst, table)
 			addShardIdToForeignKeyPerTable(isAddedAtFirst, table)
 			addShardIdToReferencedTableFks(tableId, isAddedAtFirst)
-			session.UpdateSessionFile()
+			updateSessionFile = true
 		}
 	}
+	common.TruncatePrimaryKey(conv, tableId)
+	common.TruncateIndexesOverKeyLimit(conv, []string{tableId})
+	// The restored table and the tables referencing it may have foreign keys
+	// with more key columns than Spanner allows.
+	common.SkipForeignKeysOverKeyLimit(conv, common.GetSortedTableIdsBySrcName(conv.SrcSchema))
 	sessionState.Conv = conv
+	if updateSessionFile {
+		session.UpdateSessionFile()
+	}
 	primarykey.DetectHotspot()
 
 	convm := session.ConvWithMetadata{
@@ -1409,6 +1438,9 @@ func dropTableHelper(w http.ResponseWriter, tableId string) session.ConvWithMeta
 	}
 	delete(syntheticPkey, tableId)
 	delete(sessionState.Conv.UniquePKey, tableId)
+	delete(sessionState.Conv.TruncatedPrimaryKeys, tableId)
+	delete(sessionState.Conv.TruncatedIndexes, tableId)
+	delete(sessionState.Conv.SkippedWideForeignKeys, tableId)
 	if srcTable, ok := sessionState.Conv.SrcSchema[tableId]; ok {
 		delete(sessionState.Conv.ToSpanner, srcTable.Name)
 	}
@@ -1638,7 +1670,18 @@ func setShardIdColumnAsPrimaryKeyPerTable(isAddedAtFirst bool, table ddl.CreateT
 		size := len(table.PrimaryKeys)
 		pkRequest.Columns = append(pkRequest.Columns, ddl.IndexKey{ColId: table.ShardIdColumn, Order: size + 1})
 	}
+	conv := session.GetSessionState().Conv
+	// UpdatePrimaryKey clears the record of an earlier truncation, which
+	// still applies, since the key is only extended with the shard id column.
+	truncatedBefore := conv.TruncatedPrimaryKeys[table.Id]
 	primarykey.UpdatePrimaryKey(pkRequest)
+	// Adding the shard id column can take the key, and the keys of the
+	// table's indexes, over Spanner's limit.
+	common.TruncatePrimaryKey(conv, table.Id)
+	if len(truncatedBefore) > 0 {
+		common.RestorePrimaryKeyTruncated(conv, table.Id, truncatedBefore)
+	}
+	common.TruncateIndexesOverKeyLimit(session.GetSessionState().Conv, []string{table.Id})
 }
 
 func addShardIdColumnToForeignKeys(isAddedAtFirst bool) {

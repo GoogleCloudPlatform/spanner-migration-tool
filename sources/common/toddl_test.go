@@ -17,7 +17,9 @@ package common
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -2059,4 +2061,597 @@ func TestSchemaToSpannerDDLHelper_ReservedIndexName(t *testing.T) {
 			},
 		}, rep.TableReports[0].Issues[0].IssueList)
 	}
+}
+
+// wideKeyTable returns a table with numCols VARCHAR columns k01, k02, ...
+// (ids pk1, pk2, ..., which can't clash with generated column ids).
+// Their key order is reversed, so k01 is the last key column. If unique is
+// false they form its primary key; otherwise the table has no primary key and
+// a unique index over them, which AddPrimaryKeys turns into the primary key.
+func wideKeyTable(numCols int, unique bool) schema.Table {
+	table := schema.Table{Name: "wide_pk", Id: "t1", ColDefs: map[string]schema.Column{}}
+	var keys []schema.Key
+	for i := 1; i <= numCols; i++ {
+		id := fmt.Sprintf("pk%d", i)
+		table.ColIds = append(table.ColIds, id)
+		table.ColDefs[id] = schema.Column{Name: fmt.Sprintf("k%02d", i), Id: id, NotNull: true, Type: schema.Type{Name: "VARCHAR", Mods: []int64{10}}}
+		keys = append(keys, schema.Key{ColId: id, Order: numCols + 1 - i})
+	}
+	if unique {
+		table.Indexes = []schema.Index{{Name: "wide_uk", Id: "i1", Unique: true, Keys: keys}}
+	} else {
+		table.PrimaryKeys = keys
+	}
+	return table
+}
+
+// expectedKeyColumns returns the ids of the first n key columns of
+// wideKeyTable(numCols, ...), in key order.
+func expectedKeyColumns(numCols, n int) []string {
+	var ids []string
+	for i := 0; i < n; i++ {
+		ids = append(ids, fmt.Sprintf("pk%d", numCols-i))
+	}
+	return ids
+}
+
+// keyColumnIds returns the ids of the key columns in key order, or nil if the
+// key orders aren't 1, 2, ...
+func keyColumnIds(keys []ddl.IndexKey) []string {
+	keys = slices.Clone(keys)
+	slices.SortFunc(keys, func(a, b ddl.IndexKey) int { return a.Order - b.Order })
+	var ids []string
+	for i, k := range keys {
+		if k.Order != i+1 {
+			return nil
+		}
+		ids = append(ids, k.ColId)
+	}
+	return ids
+}
+
+const truncatedPKWarning = "Table 'wide_pk': Spanner allows at most 16 primary key columns, so the primary key was cut to its first 16 columns: column 'k01' was removed from the key and kept as a regular column. " +
+	"Rows that differ only in this column will have the same key and collide in Spanner. " +
+	"Please review the primary key, e.g. use a synthetic key, or a composite or hashed key that keeps rows unique"
+
+func TestSchemaToSpannerDDL_PrimaryKeyColumnLimit(t *testing.T) {
+	tests := []struct {
+		name            string
+		srcTable        schema.Table
+		sharded         bool
+		expectedPK      []string
+		expectedDropped []string
+		expectedWarning []reports.Issue
+	}{
+		{
+			name:       "primary key with 16 columns",
+			srcTable:   wideKeyTable(16, false),
+			expectedPK: expectedKeyColumns(16, 16),
+		},
+		{
+			name:            "primary key with 17 columns",
+			srcTable:        wideKeyTable(17, false),
+			expectedPK:      expectedKeyColumns(17, 16),
+			expectedDropped: []string{"pk1"},
+			expectedWarning: []reports.Issue{{Category: "PRIMARY_KEY_TRUNCATED", Description: truncatedPKWarning}},
+		},
+		{
+			name:            "primary key with 20 columns",
+			srcTable:        wideKeyTable(20, false),
+			expectedPK:      expectedKeyColumns(20, 16),
+			expectedDropped: []string{"pk4", "pk3", "pk2", "pk1"},
+			expectedWarning: []reports.Issue{{Category: "PRIMARY_KEY_TRUNCATED", Description: "Table 'wide_pk': Spanner allows at most 16 primary key columns, so the primary key was cut to its first 16 columns: columns 'k04', 'k03', 'k02', 'k01' were removed from the key and kept as regular columns. " +
+				"Rows that differ only in these columns will have the same key and collide in Spanner. " +
+				"Please review the primary key, e.g. use a synthetic key, or a composite or hashed key that keeps rows unique"}},
+		},
+		{
+			name:            "primary key with 17 columns in a sharded migration",
+			srcTable:        wideKeyTable(17, false),
+			sharded:         true,
+			expectedPK:      expectedKeyColumns(17, 16),
+			expectedDropped: []string{"pk1"},
+			expectedWarning: []reports.Issue{{Category: "PRIMARY_KEY_TRUNCATED", Description: truncatedPKWarning}},
+		},
+		{
+			name:            "unique index with 17 columns used as primary key",
+			srcTable:        wideKeyTable(17, true),
+			expectedPK:      expectedKeyColumns(17, 16),
+			expectedDropped: []string{"pk1"},
+			expectedWarning: []reports.Issue{{Category: "PRIMARY_KEY_TRUNCATED", Description: truncatedPKWarning}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conv := internal.MakeConv()
+			conv.SetSchemaMode()
+			conv.SrcSchema[tc.srcTable.Id] = tc.srcTable
+			mockToddl := new(MockToDdl)
+			mockToddl.On("ToSpannerType", mock.Anything, "", mock.Anything, mock.Anything).Return(ddl.Type{Name: ddl.String, Len: 10}, []internal.SchemaIssue(nil))
+
+			ss := SchemaToSpannerImpl{}
+			assert.Nil(t, ss.SchemaToSpannerDDL(conv, mockToddl, internal.AdditionalSchemaAttributes{IsSharded: tc.sharded}))
+
+			spTable := conv.SpSchema["t1"]
+			// The first 16 columns by key order form the key, and every column
+			// stays on the table.
+			assert.Equal(t, tc.expectedPK, keyColumnIds(spTable.PrimaryKeys))
+			numCols := len(tc.srcTable.ColIds)
+			if tc.sharded {
+				assert.NotEmpty(t, spTable.ShardIdColumn)
+				numCols++
+			}
+			assert.Equal(t, numCols, len(spTable.ColIds))
+
+			assert.Equal(t, tc.expectedDropped != nil, slices.Contains(conv.SchemaIssues["t1"].TableLevelIssues, internal.PrimaryKeyTruncated))
+			assert.Equal(t, tc.expectedDropped, conv.TruncatedPrimaryKeys["t1"])
+			if len(tc.srcTable.Indexes) != 0 {
+				// The key taken from the unique index lists only the kept
+				// columns, and the removed column is no longer marked as part of it.
+				assert.ElementsMatch(t, tc.expectedPK, conv.UniquePKey["t1"])
+				assert.Empty(t, conv.SchemaIssues["t1"].ColumnLevelIssues["pk1"])
+			}
+
+			// The warning is in the schema report (CLI and web UI), and the
+			// table has no errors.
+			tableReports := reports.AnalyzeTables(conv, nil)
+			assert.Equal(t, 1, len(tableReports))
+			assert.Equal(t, int64(0), tableReports[0].Errors)
+			rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.POSTGRES, "testdb", conv, nil, true, true)
+			assert.Equal(t, 1, len(rep.TableReports))
+			var warnings []reports.Issue
+			for _, issues := range rep.TableReports[0].Issues {
+				assert.NotEqual(t, "Error", issues.IssueType)
+				if issues.IssueType != "Warning" {
+					continue
+				}
+				for _, issue := range issues.IssueList {
+					if issue.Category == "PRIMARY_KEY_TRUNCATED" {
+						warnings = append(warnings, issue)
+					}
+				}
+			}
+			assert.Equal(t, tc.expectedWarning, warnings)
+		})
+	}
+}
+
+// keyTable returns a Spanner table whose primary key is made of numKeys
+// columns c1, c2, ... in that order, plus the given extra columns.
+func keyTable(numKeys int, extra ...ddl.ColumnDef) ddl.CreateTable {
+	table := ddl.CreateTable{Name: "wide_pk", Id: "t1", ColDefs: map[string]ddl.ColumnDef{}}
+	for i := 1; i <= numKeys; i++ {
+		id := fmt.Sprintf("c%d", i)
+		table.ColIds = append(table.ColIds, id)
+		table.ColDefs[id] = ddl.ColumnDef{Name: fmt.Sprintf("k%02d", i), Id: id, T: ddl.Type{Name: ddl.Int64}}
+		table.PrimaryKeys = append(table.PrimaryKeys, ddl.IndexKey{ColId: id, Order: i})
+	}
+	for _, col := range extra {
+		table.ColIds = append(table.ColIds, col.Id)
+		table.ColDefs[col.Id] = col
+	}
+	return table
+}
+
+func TestTruncatePrimaryKey(t *testing.T) {
+	shardCol := ddl.ColumnDef{Name: "migration_shard_id", Id: "shard", T: ddl.Type{Name: ddl.String, Len: 50}}
+	tests := []struct {
+		name            string
+		table           func() ddl.CreateTable
+		expectedPK      []string
+		expectedDropped []string
+	}{
+		{
+			name:       "16 columns are left alone",
+			table:      func() ddl.CreateTable { return keyTable(16) },
+			expectedPK: expectedIds(1, 16),
+		},
+		{
+			name:            "keys are taken by order, not by position",
+			table:           func() ddl.CreateTable { tbl := keyTable(17); slices.Reverse(tbl.PrimaryKeys); return tbl },
+			expectedPK:      expectedIds(1, 16),
+			expectedDropped: []string{"c17"},
+		},
+		{
+			name:            "20 columns lose the last 4 by order",
+			table:           func() ddl.CreateTable { return keyTable(20) },
+			expectedPK:      expectedIds(1, 16),
+			expectedDropped: expectedIds(17, 20),
+		},
+		{
+			name: "shard id column added at the start of the key is kept",
+			table: func() ddl.CreateTable {
+				tbl := keyTable(16, shardCol)
+				tbl.ShardIdColumn = "shard"
+				for i := range tbl.PrimaryKeys {
+					tbl.PrimaryKeys[i].Order++
+				}
+				tbl.PrimaryKeys = append(tbl.PrimaryKeys, ddl.IndexKey{ColId: "shard", Order: 1})
+				return tbl
+			},
+			expectedPK:      append([]string{"shard"}, expectedIds(1, 15)...),
+			expectedDropped: []string{"c16"},
+		},
+		{
+			name: "shard id column in the middle of the key is kept",
+			table: func() ddl.CreateTable {
+				tbl := keyTable(16, shardCol)
+				tbl.ShardIdColumn = "shard"
+				for i := range tbl.PrimaryKeys {
+					if tbl.PrimaryKeys[i].Order > 8 {
+						tbl.PrimaryKeys[i].Order++
+					}
+				}
+				tbl.PrimaryKeys = append(tbl.PrimaryKeys, ddl.IndexKey{ColId: "shard", Order: 9})
+				return tbl
+			},
+			expectedPK:      append(append(expectedIds(1, 8), "shard"), expectedIds(9, 15)...),
+			expectedDropped: []string{"c16"},
+		},
+		{
+			name: "shard id column added at the end of the key is kept",
+			table: func() ddl.CreateTable {
+				tbl := keyTable(16, shardCol)
+				tbl.ShardIdColumn = "shard"
+				tbl.PrimaryKeys = append(tbl.PrimaryKeys, ddl.IndexKey{ColId: "shard", Order: 17})
+				return tbl
+			},
+			expectedPK:      append(expectedIds(1, 15), "shard"),
+			expectedDropped: []string{"c16"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conv := internal.MakeConv()
+			conv.SpSchema["t1"] = tc.table()
+			conv.SchemaIssues["t1"] = internal.TableIssues{ColumnLevelIssues: map[string][]internal.SchemaIssue{}}
+			TruncatePrimaryKey(conv, "t1")
+
+			spTable := conv.SpSchema["t1"]
+			assert.Equal(t, tc.expectedPK, keyColumnIds(spTable.PrimaryKeys))
+			assert.Equal(t, tc.expectedDropped, conv.TruncatedPrimaryKeys["t1"])
+			assert.Equal(t, tc.expectedDropped != nil, slices.Contains(conv.SchemaIssues["t1"].TableLevelIssues, internal.PrimaryKeyTruncated))
+			for _, colId := range tc.expectedDropped {
+				assert.Contains(t, spTable.ColIds, colId)
+			}
+
+			// Truncating again changes nothing and doesn't repeat the warning.
+			TruncatePrimaryKey(conv, "t1")
+			assert.Equal(t, tc.expectedPK, keyColumnIds(conv.SpSchema["t1"].PrimaryKeys))
+			assert.Equal(t, tc.expectedDropped, conv.TruncatedPrimaryKeys["t1"])
+			count := 0
+			for _, issue := range conv.SchemaIssues["t1"].TableLevelIssues {
+				if issue == internal.PrimaryKeyTruncated {
+					count++
+				}
+			}
+			// The warning is added once per table, however many columns
+			// were removed.
+			expectedCount := 0
+			if len(tc.expectedDropped) > 0 {
+				expectedCount = 1
+			}
+			assert.Equal(t, expectedCount, count)
+		})
+	}
+}
+
+func expectedIds(from, to int) []string {
+	var ids []string
+	for i := from; i <= to; i++ {
+		ids = append(ids, fmt.Sprintf("c%d", i))
+	}
+	return ids
+}
+
+func TestTruncatePrimaryKey_RecomputesNonKeyColumnSize(t *testing.T) {
+	conv := internal.MakeConv()
+	table := keyTable(17)
+	// Column 17 is too large to be a non-key column, so once it leaves the key
+	// the table exceeds Spanner's non-key column size limit.
+	col := table.ColDefs["c17"]
+	col.T = ddl.Type{Name: ddl.Bytes, Len: ddl.MaxNonKeyColumnLength + 1}
+	table.ColDefs["c17"] = col
+	conv.SpSchema["t1"] = table
+	ComputeNonKeyColumnSize(conv, "t1")
+	assert.NotContains(t, conv.SchemaIssues["t1"].TableLevelIssues, internal.RowLimitExceeded)
+
+	TruncatePrimaryKey(conv, "t1")
+	assert.Equal(t, []internal.SchemaIssue{internal.PrimaryKeyTruncated, internal.RowLimitExceeded}, conv.SchemaIssues["t1"].TableLevelIssues)
+}
+
+func TestSchemaToSpannerDDL_IndexKeyColumnLimit(t *testing.T) {
+	// wideIdxTable returns a table with primary key columns pk1..pkN (none if
+	// numPkCols is 0) and columns c1..c16, and an index on keyCols. Column ids
+	// are the names prefixed with "id_", so that they can't collide with the
+	// id of a synthetic primary key column.
+	wideIdxTable := func(numPkCols int, keyCols ...string) schema.Table {
+		table := schema.Table{Name: "wide_idx", Id: "t1", ColDefs: map[string]schema.Column{}}
+		var names []string
+		for i := 1; i <= numPkCols; i++ {
+			names = append(names, fmt.Sprintf("pk%d", i))
+			table.PrimaryKeys = append(table.PrimaryKeys, schema.Key{ColId: fmt.Sprintf("id_pk%d", i), Order: i})
+		}
+		for i := 1; i <= 16; i++ {
+			names = append(names, fmt.Sprintf("c%d", i))
+		}
+		for _, name := range names {
+			table.ColIds = append(table.ColIds, "id_"+name)
+			table.ColDefs["id_"+name] = schema.Column{Name: name, Id: "id_" + name, Type: schema.Type{Name: "INT"}}
+		}
+		idx := schema.Index{Name: "wide_idx_ix", Id: "i1"}
+		for i, col := range keyCols {
+			idx.Keys = append(idx.Keys, schema.Key{ColId: "id_" + col, Order: i + 1})
+		}
+		table.Indexes = []schema.Index{idx}
+		return table
+	}
+	cols := func(from, to int) []string {
+		var l []string
+		for i := from; i <= to; i++ {
+			l = append(l, fmt.Sprintf("c%d", i))
+		}
+		return l
+	}
+	unique := func(table schema.Table) schema.Table {
+		table.Indexes[0].Unique = true
+		return table
+	}
+	ids := func(names ...string) []string {
+		var l []string
+		for _, name := range names {
+			l = append(l, "id_"+name)
+		}
+		return l
+	}
+	tests := []struct {
+		name     string
+		srcTable schema.Table
+		// keptKeys are the ids of the index key columns kept, in key order;
+		// nil if the index is skipped.
+		keptKeys []string
+		// removed are the names of the index key columns removed; nil if the
+		// index fits.
+		removed     []string
+		skippedKeys int // Key column count of a skipped index.
+		cutKeys     int // Key column count of a cut index before the cut.
+		warning     string
+	}{
+		{name: "15 columns and a 1-column primary key", srcTable: wideIdxTable(1, cols(1, 15)...), keptKeys: ids(cols(1, 15)...)},
+		{name: "16 columns and a 1-column primary key", srcTable: wideIdxTable(1, cols(1, 16)...), keptKeys: ids(cols(1, 15)...), removed: []string{"c16"},
+			warning: "Table 'wide_idx': Index 'wide_idx_ix' was cut to fit Spanner's 16 key-column limit (counting the table's primary key columns): column(s) 'c16' were removed from the index key"},
+		{name: "unique index with 16 columns and a 1-column primary key", srcTable: unique(wideIdxTable(1, cols(1, 16)...)), keptKeys: ids(cols(1, 15)...), removed: []string{"c16"},
+			warning: "Table 'wide_idx': Index 'wide_idx_ix' was cut to fit Spanner's 16 key-column limit (counting the table's primary key columns): column(s) 'c16' were removed from the index key. " +
+				"The unique constraint now covers fewer columns, so rows that are unique only through the removed columns will collide"},
+		{name: "primary key column and 15 columns", srcTable: wideIdxTable(1, append([]string{"pk1"}, cols(1, 15)...)...), keptKeys: ids(append([]string{"pk1"}, cols(1, 15)...)...)},
+		{name: "primary key column and 16 columns", srcTable: wideIdxTable(1, append([]string{"pk1"}, cols(1, 16)...)...), keptKeys: ids(append([]string{"pk1"}, cols(1, 15)...)...), removed: []string{"c16"},
+			warning: "Table 'wide_idx': Index 'wide_idx_ix' was cut to fit Spanner's 16 key-column limit (counting the table's primary key columns): column(s) 'c16' were removed from the index key"},
+		{name: "14 columns and a 2-column primary key", srcTable: wideIdxTable(2, cols(1, 14)...), keptKeys: ids(cols(1, 14)...)},
+		{name: "16 columns and a 2-column primary key", srcTable: wideIdxTable(2, cols(1, 16)...), keptKeys: ids(cols(1, 14)...), removed: []string{"c15", "c16"}, cutKeys: 18,
+			warning: "Table 'wide_idx': Index 'wide_idx_ix' was cut to fit Spanner's 16 key-column limit (counting the table's primary key columns): column(s) 'c15', 'c16' were removed from the index key"},
+		{name: "16 columns and a synthetic primary key", srcTable: wideIdxTable(0, cols(1, 16)...), keptKeys: ids(cols(1, 15)...), removed: []string{"c16"},
+			warning: "Table 'wide_idx': Index 'wide_idx_ix' was cut to fit Spanner's 16 key-column limit (counting the table's primary key columns): column(s) 'c16' were removed from the index key"},
+		// The 17-column primary key is cut to 16 columns first, which leaves
+		// no room for the index's own column, so the index is skipped.
+		{name: "1 column and a 17-column primary key", srcTable: func() schema.Table {
+			table := wideKeyTable(17, false)
+			table.ColIds = append(table.ColIds, "id_c1")
+			table.ColDefs["id_c1"] = schema.Column{Name: "c1", Id: "id_c1", Type: schema.Type{Name: "INT"}}
+			table.Indexes = []schema.Index{{Name: "wide_idx_ix", Id: "i1", Keys: []schema.Key{{ColId: "id_c1", Order: 1}}}}
+			return table
+		}(), skippedKeys: 17,
+			warning: "Table 'wide_pk': Index 'wide_idx_ix' was skipped because its key has 17 columns, counting the primary key columns that Spanner adds to the index key, but Spanner allows at most 16"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conv := internal.MakeConv()
+			conv.SetSchemaMode()
+			conv.SrcSchema[tc.srcTable.Id] = tc.srcTable
+			mockToddl := new(MockToDdl)
+			mockToddl.On("ToSpannerType", mock.Anything, "", mock.Anything, mock.Anything).Return(ddl.Type{Name: ddl.Int64}, []internal.SchemaIssue(nil))
+
+			ss := SchemaToSpannerImpl{}
+			assert.Nil(t, ss.SchemaToSpannerDDL(conv, mockToddl, internal.AdditionalSchemaAttributes{}))
+
+			spTable := conv.SpSchema["t1"]
+			assert.LessOrEqual(t, len(spTable.PrimaryKeys), ddl.MaxKeyColumns)
+			var warnings []reports.Issue
+			rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.SQLSERVER, "testdb", conv, nil, true, true)
+			for _, issues := range rep.TableReports[0].Issues {
+				assert.NotEqual(t, "Error", issues.IssueType)
+				for _, issue := range issues.IssueList {
+					if issue.Category == "INDEX_KEY_TRUNCATED" {
+						warnings = append(warnings, issue)
+					}
+				}
+			}
+			assert.Equal(t, int64(0), reports.AnalyzeTables(conv, nil)[0].Errors)
+			if tc.warning == "" {
+				assert.Equal(t, 1, len(spTable.Indexes))
+				assert.Equal(t, tc.keptKeys, keyColumnIds(spTable.Indexes[0].Keys))
+				assert.Empty(t, conv.TruncatedIndexes)
+				assert.NotContains(t, conv.SchemaIssues["t1"].TableLevelIssues, internal.IndexKeyTruncated)
+				assert.Empty(t, warnings)
+				return
+			}
+			assert.Contains(t, conv.SchemaIssues["t1"].TableLevelIssues, internal.IndexKeyTruncated)
+			assert.Equal(t, []reports.Issue{{Category: "INDEX_KEY_TRUNCATED", Description: tc.warning}}, warnings)
+			if tc.skippedKeys > 0 {
+				assert.Empty(t, spTable.Indexes)
+				assert.False(t, conv.UsedNames["wide_idx_ix"])
+				assert.Equal(t, []internal.TruncatedIndex{{Name: "wide_idx_ix", KeyColumns: tc.skippedKeys, Skipped: true}}, conv.TruncatedIndexes["t1"])
+				return
+			}
+			// The index is kept with the start of its key; its name stays used.
+			assert.Equal(t, 1, len(spTable.Indexes))
+			assert.Equal(t, tc.keptKeys, keyColumnIds(spTable.Indexes[0].Keys))
+			assert.Equal(t, tc.srcTable.Indexes[0].Unique, spTable.Indexes[0].Unique)
+			assert.True(t, conv.UsedNames["wide_idx_ix"])
+			assert.Equal(t, ids(tc.removed...), conv.TruncatedIndexes["t1"][0].RemovedColIds)
+			cutKeys := tc.cutKeys
+			if cutKeys == 0 {
+				cutKeys = 17
+			}
+			assert.Equal(t, cutKeys, conv.TruncatedIndexes["t1"][0].KeyColumns)
+			assert.Equal(t, ddl.MaxKeyColumns, IndexKeyColumnCount(spTable, spTable.Indexes[0]))
+		})
+	}
+}
+
+func TestSchemaToSpannerDDL_ForeignKeyKeyColumnLimit(t *testing.T) {
+	// fkTables returns a parent table "p" with a primary key on numParentPk
+	// columns k1, k2, ... and a child table "c" with columns f1..fN and a
+	// foreign key from f1..f<numFkCols> to k1..k<numFkCols>. The child's
+	// primary key is its column "id", or f1..f<numFkCols> if fkIsPk.
+	fkTables := func(numParentPk, numFkCols int, fkIsPk bool) (schema.Table, schema.Table) {
+		parent := schema.Table{Name: "parent", Id: "p", ColDefs: map[string]schema.Column{}}
+		for i := 1; i <= numParentPk; i++ {
+			id := fmt.Sprintf("p_k%d", i)
+			parent.ColIds = append(parent.ColIds, id)
+			parent.ColDefs[id] = schema.Column{Name: fmt.Sprintf("k%d", i), Id: id, NotNull: true, Type: schema.Type{Name: "INT"}}
+			parent.PrimaryKeys = append(parent.PrimaryKeys, schema.Key{ColId: id, Order: i})
+		}
+		child := schema.Table{Name: "child", Id: "c", ColDefs: map[string]schema.Column{}}
+		if !fkIsPk {
+			child.ColIds = append(child.ColIds, "c_id")
+			child.ColDefs["c_id"] = schema.Column{Name: "id", Id: "c_id", NotNull: true, Type: schema.Type{Name: "INT"}}
+			child.PrimaryKeys = []schema.Key{{ColId: "c_id", Order: 1}}
+		}
+		fk := schema.ForeignKey{Name: "child_fk", Id: "fk1", ReferTableId: "p", IsDeferrable: true}
+		for i := 1; i <= numFkCols; i++ {
+			id := fmt.Sprintf("c_f%d", i)
+			child.ColIds = append(child.ColIds, id)
+			child.ColDefs[id] = schema.Column{Name: fmt.Sprintf("f%d", i), Id: id, NotNull: true, Type: schema.Type{Name: "INT"}}
+			fk.ColIds = append(fk.ColIds, id)
+			fk.ReferColumnIds = append(fk.ReferColumnIds, fmt.Sprintf("p_k%d", i))
+			if fkIsPk {
+				child.PrimaryKeys = append(child.PrimaryKeys, schema.Key{ColId: id, Order: i})
+			}
+		}
+		child.ForeignKeys = []schema.ForeignKey{fk}
+		return parent, child
+	}
+	tests := []struct {
+		name        string
+		numParentPk int
+		numFkCols   int
+		fkIsPk      bool
+		// skippedKeys is the key column count reported for the skipped
+		// foreign key, or 0 if the foreign key is kept.
+		skippedKeys int
+	}{
+		// The parent key is cut to 16 columns, and the child's foreign key on
+		// all 17 parent columns plus the child's primary key needs 18.
+		{name: "17-column foreign key to a 17-column primary key", numParentPk: 17, numFkCols: 17, skippedKeys: 18},
+		{name: "16-column foreign key and a separate child primary key", numParentPk: 16, numFkCols: 16, skippedKeys: 17},
+		{name: "16-column foreign key that is the child primary key", numParentPk: 16, numFkCols: 16, fkIsPk: true},
+		{name: "15-column foreign key and a separate child primary key", numParentPk: 15, numFkCols: 15},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, child := fkTables(tc.numParentPk, tc.numFkCols, tc.fkIsPk)
+			conv := internal.MakeConv()
+			conv.SetSchemaMode()
+			conv.SrcSchema[parent.Id] = parent
+			conv.SrcSchema[child.Id] = child
+			mockToddl := new(MockToDdl)
+			mockToddl.On("ToSpannerType", mock.Anything, "", mock.Anything, mock.Anything).Return(ddl.Type{Name: ddl.Int64}, []internal.SchemaIssue(nil))
+
+			ss := SchemaToSpannerImpl{}
+			assert.Nil(t, ss.SchemaToSpannerDDL(conv, mockToddl, internal.AdditionalSchemaAttributes{}))
+
+			var warnings []reports.Issue
+			rep := (&reports.ReportImpl{}).GenerateStructuredReport(constants.SQLSERVER, "testdb", conv, nil, true, true)
+			for _, tr := range rep.TableReports {
+				for _, issues := range tr.Issues {
+					assert.NotEqual(t, "Error", issues.IssueType)
+					for _, issue := range issues.IssueList {
+						if issue.Category == "FOREIGN_KEY_KEY_LIMIT_EXCEEDED" {
+							warnings = append(warnings, issue)
+						}
+					}
+				}
+			}
+			if tc.skippedKeys == 0 {
+				assert.Equal(t, 1, len(conv.SpSchema["c"].ForeignKeys))
+				assert.True(t, conv.UsedNames["child_fk"])
+				assert.Contains(t, conv.SchemaIssues["c"].TableLevelIssues, internal.ForeignKeyDeferrableNotSupported)
+				assert.Empty(t, conv.SkippedWideForeignKeys)
+				assert.NotContains(t, conv.SchemaIssues["c"].TableLevelIssues, internal.ForeignKeyKeyLimitExceeded)
+				assert.Empty(t, warnings)
+				return
+			}
+			assert.Empty(t, conv.SpSchema["c"].ForeignKeys)
+			assert.Equal(t, []internal.SkippedWideKey{{Name: "child_fk", KeyColumns: tc.skippedKeys}}, conv.SkippedWideForeignKeys["c"])
+			// The skipped foreign key frees its name and leaves no warning
+			// about its deferrability.
+			assert.False(t, conv.UsedNames["child_fk"])
+			assert.Equal(t, []internal.SchemaIssue{internal.ForeignKeyKeyLimitExceeded}, conv.SchemaIssues["c"].TableLevelIssues)
+			assert.Equal(t, []reports.Issue{{
+				Category:    "FOREIGN_KEY_KEY_LIMIT_EXCEEDED",
+				Description: fmt.Sprintf("Table 'child': Foreign key 'child_fk' was skipped because the index Spanner creates to back it would have %d key columns, counting the primary key columns of its table, but Spanner allows at most 16", tc.skippedKeys),
+			}}, warnings)
+		})
+	}
+}
+
+// Cutting the same index again, e.g. after it was restored, records it once.
+func TestTruncateIndexesOverKeyLimit_RecordsIndexOnce(t *testing.T) {
+	conv := internal.MakeConv()
+	table := keyTable(15)
+	for _, id := range []string{"c16", "c17"} {
+		table.ColIds = append(table.ColIds, id)
+		table.ColDefs[id] = ddl.ColumnDef{Name: id, Id: id, T: ddl.Type{Name: ddl.Int64}}
+	}
+	index := ddl.CreateIndex{Name: "wide_idx", Id: "i1", TableId: "t1", Keys: []ddl.IndexKey{{ColId: "c16", Order: 1}, {ColId: "c17", Order: 2}}}
+	for i := 0; i < 2; i++ {
+		table.Indexes = []ddl.CreateIndex{index}
+		conv.SpSchema["t1"] = table
+		conv.UsedNames["wide_idx"] = true
+		TruncateIndexesOverKeyLimit(conv, []string{"t1"})
+	}
+	assert.Equal(t, []ddl.IndexKey{{ColId: "c16", Order: 1}}, conv.SpSchema["t1"].Indexes[0].Keys)
+	assert.True(t, conv.UsedNames["wide_idx"])
+	assert.Equal(t, []internal.TruncatedIndex{{Name: "wide_idx", KeyColumns: 17, RemovedColIds: []string{"c17"}}}, conv.TruncatedIndexes["t1"])
+	assert.Equal(t, []internal.SchemaIssue{internal.IndexKeyTruncated}, conv.SchemaIssues["t1"].TableLevelIssues)
+}
+
+func TestCutIndexKey(t *testing.T) {
+	table := keyTable(15)
+	// Keys out of position order; the cut follows key order. c3 is a primary
+	// key column, so it adds no key column; the 16th key column is c16.
+	index := ddl.CreateIndex{Keys: []ddl.IndexKey{{ColId: "c18", Order: 3}, {ColId: "c3", Order: 2, Desc: true}, {ColId: "c16", Order: 1}, {ColId: "c17", Order: 4}}}
+	kept, removed := CutIndexKey(table, index)
+	assert.Equal(t, []ddl.IndexKey{{ColId: "c16", Order: 1}, {ColId: "c3", Order: 2, Desc: true}}, kept)
+	assert.Equal(t, []string{"c18", "c17"}, removed)
+
+	// With a 16-column primary key not even the first non-key column fits.
+	kept, removed = CutIndexKey(keyTable(16), ddl.CreateIndex{Keys: []ddl.IndexKey{{ColId: "c17", Order: 1}}})
+	assert.Empty(t, kept)
+	assert.Equal(t, []string{"c17"}, removed)
+}
+
+// In PostgreSQL dialect a NUMERIC primary key column is mapped to VARCHAR,
+// but a primary key column past the first 16 by key order is mapped as a
+// regular column, since it doesn't stay in the key.
+func TestSchemaToSpannerDDL_PrimaryKeyColumnsPastLimitMappedAsRegular(t *testing.T) {
+	conv := internal.MakeConv()
+	conv.SetSchemaMode()
+	conv.SpDialect = constants.DIALECT_POSTGRESQL
+	// k01 (id pk1) is the 17th primary key column by key order.
+	srcTable := wideKeyTable(17, false)
+	conv.SrcSchema[srcTable.Id] = srcTable
+	mockToddl := new(MockToDdl)
+	mockToddl.On("ToSpannerType", mock.Anything, "", mock.Anything, true).Return(ddl.Type{Name: ddl.String, Len: ddl.MaxLength}, []internal.SchemaIssue{internal.NumericPKNotSupported})
+	mockToddl.On("ToSpannerType", mock.Anything, "", mock.Anything, false).Return(ddl.Type{Name: ddl.Numeric}, []internal.SchemaIssue(nil))
+
+	ss := SchemaToSpannerImpl{}
+	assert.Nil(t, ss.SchemaToSpannerDDL(conv, mockToddl, internal.AdditionalSchemaAttributes{}))
+
+	spTable := conv.SpSchema["t1"]
+	assert.Equal(t, expectedKeyColumns(17, 16), keyColumnIds(spTable.PrimaryKeys))
+	assert.Equal(t, ddl.Type{Name: ddl.Numeric}, spTable.ColDefs["pk1"].T)
+	assert.NotContains(t, conv.SchemaIssues["t1"].ColumnLevelIssues["pk1"], internal.NumericPKNotSupported)
+	assert.Equal(t, ddl.Type{Name: ddl.String, Len: ddl.MaxLength}, spTable.ColDefs["pk2"].T)
+	assert.Contains(t, conv.SchemaIssues["t1"].ColumnLevelIssues["pk2"], internal.NumericPKNotSupported)
+	assert.Equal(t, []string{"pk1"}, conv.TruncatedPrimaryKeys["t1"])
 }

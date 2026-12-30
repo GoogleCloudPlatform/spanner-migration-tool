@@ -134,6 +134,15 @@ func buildTableReport(conv *internal.Conv, tableId string, badWrites map[string]
 		tr.Warnings = warnings
 		schemaIssues := conv.SchemaIssues[tableId].TableLevelIssues
 		tr.Errors = countActionableIssues(schemaIssues)
+		if slices.Contains(schemaIssues, internal.PrimaryKeyTruncated) {
+			tr.Warnings++
+		}
+		if slices.Contains(schemaIssues, internal.IndexKeyTruncated) {
+			tr.Warnings += int64(len(conv.TruncatedIndexes[tableId]))
+		}
+		if slices.Contains(schemaIssues, internal.ForeignKeyKeyLimitExceeded) {
+			tr.Warnings += int64(len(conv.SkippedWideForeignKeys[tableId]))
+		}
 		if pk, ok := conv.SyntheticPKeys[tableId]; ok {
 			tr.SyntheticPKey = pk.ColId
 			synthColName := conv.SpSchema[tableId].ColDefs[pk.ColId].Name
@@ -300,6 +309,15 @@ func buildTableReportBody(conv *internal.Conv, tableId string, issues map[string
 
 		if p.severity == warning {
 			l = append(l, buildDroppedDependentIssues(conv, tableId)...)
+			if slices.Contains(tableLevelIssues, internal.PrimaryKeyTruncated) {
+				l = append(l, buildTableLevelIssues(conv, tableId, []internal.SchemaIssue{internal.PrimaryKeyTruncated}, warning)...)
+			}
+			if slices.Contains(tableLevelIssues, internal.IndexKeyTruncated) {
+				l = append(l, truncatedIndexIssues(conv, tableId)...)
+			}
+			if slices.Contains(tableLevelIssues, internal.ForeignKeyKeyLimitExceeded) {
+				l = append(l, skippedWideForeignKeyIssues(conv, tableId)...)
+			}
 		}
 
 		// added if condition to add table level Errors
@@ -1040,6 +1058,12 @@ var IssueDB = map[internal.SchemaIssue]struct {
 	internal.ForeignKeyColumnTypeAligned: {Brief: "Column type was changed to match the referenced foreign key column", Severity: warning, Category: "FOREIGN_KEY_COLUMN_TYPE_ALIGNED"},
 	internal.NumericIndexNotSupported:    {Brief: "Spanner PostgreSQL does not support indexes on NUMERIC columns", Severity: warning, Category: "NUMERIC_INDEX_NOT_SUPPORTED"},
 	internal.ForeignKeyTypeMismatch:      {Brief: "Foreign key was skipped because its column types are incompatible with Spanner", Severity: warning, Category: "FOREIGN_KEY_TYPE_MISMATCH"},
+	internal.PrimaryKeyTruncated: {Brief: fmt.Sprintf("Spanner allows at most %d primary key columns, so only the first %d columns of the primary key are used. Rows that differ only in the other columns will collide on the key", ddl.MaxKeyColumns, ddl.MaxKeyColumns), Severity: warning, Category: "PRIMARY_KEY_TRUNCATED",
+		CategoryDescription: fmt.Sprintf("Primary key had more than %d columns and was cut to its first %d", ddl.MaxKeyColumns, ddl.MaxKeyColumns)},
+	internal.IndexKeyTruncated: {Brief: fmt.Sprintf("Spanner allows at most %d columns in an index key, counting the primary key columns of the table that are not in the index, so the index key was cut to fit", ddl.MaxKeyColumns), Severity: warning, Category: "INDEX_KEY_TRUNCATED",
+		CategoryDescription: fmt.Sprintf("Index key had more than %d columns, counting the primary key columns, and was cut to fit", ddl.MaxKeyColumns)},
+	internal.ForeignKeyKeyLimitExceeded: {Brief: fmt.Sprintf("Spanner allows at most %d key columns in the indexes it creates to back a foreign key, counting the primary key columns of the table", ddl.MaxKeyColumns), Severity: warning, Category: "FOREIGN_KEY_KEY_LIMIT_EXCEEDED",
+		CategoryDescription: fmt.Sprintf("Foreign key needed an index with more than %d key columns and was skipped", ddl.MaxKeyColumns)},
 }
 
 type Severity int
@@ -1058,7 +1082,9 @@ func countActionableIssues(issues []internal.SchemaIssue) int64 {
 	for _, issue := range issues {
 		// Notes and warnings about skipped disabled/unusable source objects are
 		// informational and do not leave broken Spanner schema state.
-		if IssueDB[issue].Severity == note || issue == internal.DisabledObjectSkipped || issue == internal.TemporalTableNotMigrated {
+		// Primary keys and indexes cut, and indexes and foreign keys skipped,
+		// for the key column limit are counted as warnings instead.
+		if IssueDB[issue].Severity == note || issue == internal.DisabledObjectSkipped || issue == internal.TemporalTableNotMigrated || issue == internal.PrimaryKeyTruncated || issue == internal.IndexKeyTruncated || issue == internal.ForeignKeyKeyLimitExceeded {
 			continue
 		}
 		count++
@@ -1073,8 +1099,9 @@ type tableIssueDescriber func(conv *internal.Conv, tableId string) (string, bool
 // tableIssueDescribers holds the table level issues whose description needs
 // details of the table, e.g. its parent tables.
 var tableIssueDescribers = map[internal.SchemaIssue]tableIssueDescriber{
-	internal.InheritedTable:     describeInheritedTable,
-	internal.NonPublicSchemaRef: describeNonPublicSchemaRef,
+	internal.InheritedTable:      describeInheritedTable,
+	internal.NonPublicSchemaRef:  describeNonPublicSchemaRef,
+	internal.PrimaryKeyTruncated: describePrimaryKeyTruncated,
 }
 
 // describeTemporalTable describes the temporal behavior of the table that is
@@ -1197,6 +1224,32 @@ func describeNonPublicSchemaRef(conv *internal.Conv, tableId string) (string, bo
 		return "", false
 	}
 	return fmt.Sprintf("Reference(s) to table(s) outside the '%s' schema (%s) are ignored", constants.PG_DEFAULT_SCHEMA, strings.Join(refs, ", ")), true
+}
+
+// describePrimaryKeyTruncated names the columns removed from the table's
+// primary key and explains the risk of rows colliding on the shorter key.
+func describePrimaryKeyTruncated(conv *internal.Conv, tableId string) (string, bool) {
+	var cols []batchedCol
+	for _, colId := range conv.TruncatedPrimaryKeys[tableId] {
+		name := colId
+		if colDef, ok := conv.SpSchema[tableId].ColDefs[colId]; ok {
+			name = colDef.Name
+		} else if srcCol, ok := conv.SrcSchema[tableId].ColDefs[colId]; ok {
+			name = srcCol.Name
+		}
+		cols = append(cols, batchedCol{name: name})
+	}
+	if len(cols) == 0 {
+		return "", false
+	}
+	removed, these := "was removed from the key and kept as a regular column", "this column"
+	if len(cols) > 1 {
+		removed, these = "were removed from the key and kept as regular columns", "these columns"
+	}
+	return fmt.Sprintf("Spanner allows at most %d primary key columns, so the primary key was cut to its first %d columns: %s %s. "+
+		"Rows that differ only in %s will have the same key and collide in Spanner. "+
+		"Please review the primary key, e.g. use a synthetic key, or a composite or hashed key that keeps rows unique",
+		ddl.MaxKeyColumns, ddl.MaxKeyColumns, describeBatchedCols(cols, false), removed, these), true
 }
 
 // AnalyzeCols returns information about the quality of schema mappings
@@ -1480,6 +1533,52 @@ func hasSchemaIssue(issues []internal.SchemaIssue, target internal.SchemaIssue) 
 		}
 	}
 	return false
+}
+
+// truncatedIndexIssues renders one warning per index on tableId recorded in
+// conv.TruncatedIndexes as cut, or skipped, because its key had too many
+// columns.
+func truncatedIndexIssues(conv *internal.Conv, tableId string) []Issue {
+	sp := conv.SpSchema[tableId]
+	var out []Issue
+	for _, truncated := range conv.TruncatedIndexes[tableId] {
+		var description string
+		if truncated.Skipped {
+			description = fmt.Sprintf("Table '%s': Index '%s' was skipped because its key has %d columns, counting the primary key columns that Spanner adds to the index key, but Spanner allows at most %d",
+				sp.Name, truncated.Name, truncated.KeyColumns, ddl.MaxKeyColumns)
+		} else {
+			var cols []string
+			for _, colId := range truncated.RemovedColIds {
+				name := colId
+				if col, ok := sp.ColDefs[colId]; ok {
+					name = col.Name
+				}
+				cols = append(cols, fmt.Sprintf("'%s'", name))
+			}
+			description = fmt.Sprintf("Table '%s': Index '%s' was cut to fit Spanner's %d key-column limit (counting the table's primary key columns): column(s) %s were removed from the index key",
+				sp.Name, truncated.Name, ddl.MaxKeyColumns, strings.Join(cols, ", "))
+			if truncated.Unique {
+				description += ". The unique constraint now covers fewer columns, so rows that are unique only through the removed columns will collide"
+			}
+		}
+		out = append(out, Issue{Category: IssueDB[internal.IndexKeyTruncated].Category, Description: description})
+	}
+	return out
+}
+
+// skippedWideForeignKeyIssues renders one warning per foreign key on tableId
+// recorded in conv.SkippedWideForeignKeys as skipped because an index backing
+// it would have too many key columns.
+func skippedWideForeignKeyIssues(conv *internal.Conv, tableId string) []Issue {
+	var out []Issue
+	for _, skipped := range conv.SkippedWideForeignKeys[tableId] {
+		out = append(out, Issue{
+			Category: IssueDB[internal.ForeignKeyKeyLimitExceeded].Category,
+			Description: fmt.Sprintf("Table '%s': Foreign key '%s' was skipped because the index Spanner creates to back it would have %d key columns, counting the primary key columns of its table, but Spanner allows at most %d",
+				conv.SpSchema[tableId].Name, skipped.Name, skipped.KeyColumns, ddl.MaxKeyColumns),
+		})
+	}
+	return out
 }
 
 // skippedPGNumericIndexIssues renders one warning per source index on tableId
