@@ -466,8 +466,9 @@ func TestE2E_CheckIndexLimits(t *testing.T) {
 			dialect: constants.DIALECT_GOOGLESQL,
 			ddls: generateCreateTableDdlWithSingleIndexDdl("t1", 17),
 
-			expectError: true,
-			expectErrorMessageContains: "too many keys",
+			// The index is skipped and reported, so the schema is created
+			// without it instead of being rejected by Spanner.
+			expectError: false,
 		},
 		{
 			name: "Postgres dialect with table with index with more than 16 columns",
@@ -475,8 +476,9 @@ func TestE2E_CheckIndexLimits(t *testing.T) {
 			dialect: constants.DIALECT_POSTGRESQL,
 			ddls: generateCreateTableDdlWithSingleIndexDdl("t1", 17),
 
-			expectError: true,
-			expectErrorMessageContains: "too many keys",
+			// The index is skipped and reported, so the schema is created
+			// without it instead of being rejected by Spanner.
+			expectError: false,
 		},
 		{
 			name: "Spanner dialect with table with index with exactly 16 columns",
