@@ -61,12 +61,13 @@ type Conv struct {
 	SpInstanceId           string                  // Spanner Instance Id
 	Source                 string                  // Source Database type being migrated
 	DatabaseOptions        ddl.DatabaseOptions
-	DefaultIdentityOptions ddl.IdentityOptions     // Default values to use for IDENTITY columns
-	NonPublicTables        []string                `json:",omitempty"` // Non-public schema tables skipped during migration.
-	NonPublicRefs          map[string][]string     `json:",omitempty"` // Source table name -> non-public schema tables it referenced.
+	DefaultIdentityOptions ddl.IdentityOptions              // Default values to use for IDENTITY columns
+	NonPublicTables        []string                         `json:",omitempty"` // Non-public schema tables skipped during migration.
+	NonPublicRefs          map[string][]string              `json:",omitempty"` // Source table name -> non-public schema tables it referenced.
 	DroppedDependents      map[string][]DroppedDependent    `json:",omitempty"` // Table id -> indexes and foreign keys dropped because a column they used was deleted.
 	SkippedNumericIndexes  map[string][]SkippedNumericIndex `json:",omitempty"` // Table id -> indexes skipped in PostgreSQL dialect because a key column is NUMERIC.
 	SkippedForeignKeys     map[string][]SkippedForeignKey   `json:",omitempty"` // Table id -> foreign keys skipped because their column types are incompatible with Spanner.
+	TruncatedPrimaryKeys   map[string][]string              `json:",omitempty"` // Table id -> ids of the columns removed from its primary key to fit Spanner's key column limit.
 }
 
 // DroppedDependentKind is the kind of object recorded in DroppedDependent.
@@ -223,6 +224,7 @@ const (
 	CollationNotMigrated
 	MaskingNotMigrated
 	TemporalTableNotMigrated
+	PrimaryKeyTruncated
 )
 
 const (
@@ -289,11 +291,6 @@ type Audit struct {
 	Progress                 Progress                               `json:"-"` // Stores information related to progress of the migration progress
 	SkipMetricsPopulation    bool                                   `json:"-"` // Flag to identify if outgoing metrics metadata needs to skipped
 }
-
-
-
-
-
 
 // Stores information related to rules during schema conversion
 type Rule struct {
@@ -371,7 +368,7 @@ func MakeConv() *Conv {
 		TimezoneOffset: "+00:00", // By default, use +00:00 offset which is equal to UTC timezone
 		UniquePKey:     make(map[string][]string),
 		Audit: Audit{
-			MigrationType:  migration.MigrationData_SCHEMA_ONLY.Enum(),
+			MigrationType: migration.MigrationData_SCHEMA_ONLY.Enum(),
 		},
 		Rules:           []Rule{},
 		SpSequences:     make(map[string]ddl.Sequence),
@@ -773,4 +770,3 @@ func (conv *Conv) AddNonPublicRef(srcTable, refSchema, refTable string) {
 		conv.NonPublicRefs[srcTable] = append(conv.NonPublicRefs[srcTable], ref)
 	}
 }
-
