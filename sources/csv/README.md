@@ -116,7 +116,10 @@ As for enclosing the array data with `[]` or `{}`, you can use either.
 **CSV Data Type Considerations:**
 
 - The only supported date format right now is **RFC3339 full-date format**.
-- The only supported timestamp format right now is **ISO 8601**.
+- The only supported timestamp format right now is **ISO 8601**: a date and a
+time separated by `T` or a space, with optional fractional seconds and an
+optional UTC offset (`Z` or `±hh:mm`), e.g. `2019-10-29T05:30:00.123+05:30`
+or `2019-10-29 05:30:00`. Timestamps without an offset are read as UTC.
 - The format to escape the quotes in json is adding an additional `"` in front
 of the double quote. `\` does not work. Also enclose the whole data inside "".
 Some modification might be required since most databases do not export CSVs with escaping quotes like mentioned.

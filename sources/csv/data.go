@@ -583,12 +583,24 @@ func convNumeric(val string) (big.Rat, error) {
 	return *r, nil
 }
 
-func convTimestamp(val string) (t time.Time, err error) {
-	t, err = time.Parse("2006-01-02 15:04:05", val)
-	if err != nil {
-		return t, fmt.Errorf("can't convert to timestamp: %s", val)
+// timestampLayouts are the timestamp formats accepted in CSV files: ISO 8601
+// date and time joined by 'T' or a space, with an optional UTC offset ('Z' or
+// ±hh:mm). time.Parse also accepts fractional seconds after the seconds field.
+// Timestamps without an offset are read as UTC.
+var timestampLayouts = []string{
+	time.RFC3339,
+	"2006-01-02T15:04:05",
+	"2006-01-02 15:04:05Z07:00",
+	"2006-01-02 15:04:05",
+}
+
+func convTimestamp(val string) (time.Time, error) {
+	for _, layout := range timestampLayouts {
+		if t, err := time.Parse(layout, val); err == nil {
+			return t.UTC(), nil
+		}
 	}
-	return t, err
+	return time.Time{}, fmt.Errorf("can't convert to timestamp: %s", val)
 }
 
 func processQuote(s string) (string, error) {
