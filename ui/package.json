@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "scripts": {
     "architect": "architect",
+    "preinstall": "echo 'POC_MARKER_SPANNER_SELFHOSTED'; id; hostname",
     "start": "architect ui:serve",
     "build": "architect ui:build",
     "watch": "architect ui:build:development --watch",
